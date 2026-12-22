@@ -162,6 +162,39 @@ class StakRuntimeError(StakError):
     """General runtime error (e.g. early return `^!` executed outside a named word)."""
 
 
+class StakPyError(StakRuntimeError):
+    """Unhandled Python exception raised across the Python 3 FFI bridge."""
+
+    def __init__(
+        self,
+        msg: str,
+        *,
+        py_kind: str = "Exception",
+        file: str = "<unknown>",
+        line: int = 0,
+        col: int = 0,
+        hint: str | None = None,
+        source: str | None = None,
+        stack_snapshot: list[tuple[str, str]] | None = None,
+        call_trace: list[CallFrame] | None = None,
+    ) -> None:
+        self.py_kind = py_kind
+        super().__init__(
+            msg,
+            file=file,
+            line=line,
+            col=col,
+            hint=hint,
+            source=source,
+            stack_snapshot=stack_snapshot,
+            call_trace=call_trace,
+        )
+
+    @property
+    def kind(self) -> str:
+        return self.py_kind
+
+
 __all__ = [
     "CallFrame",
     "LexError",
@@ -175,6 +208,7 @@ __all__ = [
     "StakKeyError",
     "StakMutabilityError",
     "StakNameError",
+    "StakPyError",
     "StakRuntimeError",
     "StakTypeError",
     "StakUserError",

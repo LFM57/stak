@@ -32,7 +32,14 @@ from .ast_nodes import (
     WordCall,
     WordDef,
 )
-from .errors import Span
+from .errors import (
+    Span,
+    StakError,
+    StakMutabilityError,
+    StakNameError,
+    StakRuntimeError,
+    StakValueError,
+)
 from .parser import parse
 from .runtime import (
     CORE_OP_FUNCTIONS,
@@ -40,6 +47,7 @@ from .runtime import (
     StakModuleExports,
     StakQuotation,
     run_module_fn,
+    undefined_name_hint,
 )
 
 
@@ -130,6 +138,7 @@ class CodeGenerator:
         self._counter: int = 0
         self._locs: list[Span] = []
         self._loc_index: dict[Span, int] = {}
+        self._repl_mode: bool = False
 
     def _fresh(self, prefix: str) -> str:
         self._counter += 1
@@ -149,11 +158,14 @@ class CodeGenerator:
         *,
         source: str | None = None,
         standalone: bool = False,
+        check_contracts: bool = True,
+        repl_locals: dict[str, tuple[list[Any], bool]] | None = None,
     ) -> CompiledModule:
         """Generate Python 3 source code for `program`."""
         self._counter = 0
         self._locs = []
         self._loc_index = {}
+        self._repl_mode = repl_locals is not None
 
         top_scope = _Scope(parent=None, is_module_top=True)
         # Pre-register top-level word and record definitions for forward/mutual references.
@@ -164,6 +176,17 @@ class CodeGenerator:
                 top_scope.records[item.name] = _RecordBinding(py_cell=None)
 
         body_lines: list[str] = []
+        if repl_locals is not None:
+            for name, (_cell, is_mut) in repl_locals.items():
+                if is_mut:
+                    py_name = self._fresh(f"_m_{name}")
+                    top_scope.locals[name] = _LocalBinding(py_name=py_name, mutable=True)
+                    body_lines.append(f"    {py_name} = _mod_locals[{name!r}][0]")
+                else:
+                    py_name = self._fresh(f"_v_{name}")
+                    top_scope.locals[name] = _LocalBinding(py_name=py_name, mutable=False)
+                    body_lines.append(f"    {py_name} = _mod_locals[{name!r}][0][0]")
+
         self._emit_sequence(program.items, top_scope, body_lines, indent=1)
 
         file_name = program.span.file
@@ -187,13 +210,15 @@ class CodeGenerator:
                 "_L = __STAK_LOCS__",
                 "",
                 "",
-                "def _stak_module(_ctx, _mod_words=None, _mod_consts=None, _mod_records=None):",
+                "def _stak_module(_ctx, _mod_words=None, _mod_consts=None, _mod_records=None, _mod_locals=None):",
                 "    if _mod_words is None:",
                 "        _mod_words = {}",
                 "    if _mod_consts is None:",
                 "        _mod_consts = {}",
                 "    if _mod_records is None:",
                 "        _mod_records = {}",
+                "    if _mod_locals is None:",
+                "        _mod_locals = {}",
             ]
         )
         lines.extend(body_lines)
@@ -202,6 +227,11 @@ class CodeGenerator:
         )
 
         if standalone:
+            ctx_args = (
+                "args=_sys.argv[1:]"
+                if check_contracts
+                else "args=_sys.argv[1:], check_contracts=False"
+            )
             lines.extend(
                 [
                     "",
@@ -209,7 +239,7 @@ class CodeGenerator:
                     'if __name__ == "__main__":',
                     "    import sys as _sys",
                     "    from stak.errors import StakError as _StakError",
-                    "    _ctx = _rt.StakContext(args=_sys.argv[1:])",
+                    f"    _ctx = _rt.StakContext({ctx_args})",
                     "    try:",
                     "        _rt.run_module_fn(_stak_module, _ctx)",
                     "    except _StakError as _exc:",
@@ -557,6 +587,8 @@ class CodeGenerator:
             py_name = self._fresh(f"_v_{node.name}")
             scope.locals[node.name] = _LocalBinding(py_name=py_name, mutable=False)
             out.append(f"{pad}{py_name} = _ctx.pop(_L[{loc_i}], {':' + node.name!r})")
+            if self._repl_mode and scope.is_module_top:
+                out.append(f"{pad}_mod_locals[{node.name!r}] = ([{py_name}], False)")
             return
 
         if node.mode == "mut":
@@ -566,6 +598,8 @@ class CodeGenerator:
             py_name = self._fresh(f"_m_{node.name}")
             scope.locals[node.name] = _LocalBinding(py_name=py_name, mutable=True)
             out.append(f"{pad}{py_name} = [_ctx.pop(_L[{loc_i}], {'::' + node.name!r})]")
+            if self._repl_mode and scope.is_module_top:
+                out.append(f"{pad}_mod_locals[{node.name!r}] = ({py_name}, True)")
             return
 
         if node.mode == "assign":
@@ -618,10 +652,14 @@ class CodeGenerator:
             py_name = self._fresh(f"_v_{target}")
             scope.locals[target] = _LocalBinding(py_name=py_name, mutable=False)
             out.append(f"{pad}{py_name} = {tmp}[{idx}]")
+            if self._repl_mode and scope.is_module_top:
+                out.append(f"{pad}_mod_locals[{target!r}] = ([{py_name}], False)")
         if node.rest is not None and node.rest != "_":
             py_name = self._fresh(f"_v_{node.rest}")
             scope.locals[node.rest] = _LocalBinding(py_name=py_name, mutable=False)
             out.append(f"{pad}{py_name} = {tmp}[{len(node.targets)}]")
+            if self._repl_mode and scope.is_module_top:
+                out.append(f"{pad}_mod_locals[{node.rest!r}] = ([{py_name}], False)")
 
     def _emit_destruct_map(
         self,
@@ -638,6 +676,8 @@ class CodeGenerator:
             py_name = self._fresh(f"_v_{key}")
             scope.locals[key] = _LocalBinding(py_name=py_name, mutable=False)
             out.append(f"{pad}{py_name} = {tmp}[{idx}]")
+            if self._repl_mode and scope.is_module_top:
+                out.append(f"{pad}_mod_locals[{key!r}] = ([{py_name}], False)")
 
     def _const_lookup_expr(self, name: str, scope: _Scope, loc_i: int) -> str:
         cb = scope.lookup_const(name)
@@ -823,6 +863,301 @@ class CodeGenerator:
 
 
 # ---------------------------------------------------------------------------
+# Static Scoping & Mutability Checker (for `stak check`)
+# ---------------------------------------------------------------------------
+
+_BUILTIN_IMPLICITS = frozenset({"_args", "_env", "_cwd", "_i", "_err", "_self"})
+
+
+class _CheckScope:
+    """Static lexical scope frame used by `check_program`."""
+
+    def __init__(
+        self,
+        parent: _CheckScope | None = None,
+        *,
+        is_module_top: bool = False,
+        in_word: bool = False,
+        in_quot: bool = False,
+    ) -> None:
+        self.parent = parent
+        self.is_module_top = is_module_top
+        self.in_word = in_word
+        self.in_quot = in_quot
+        self.locals: dict[str, bool] = {}  # name -> mutable
+        self.consts: set[str] = set()
+        self.words: set[str] = set()
+        self.records: set[str] = set()
+
+    def lookup_local(self, name: str) -> bool | None:
+        cur: _CheckScope | None = self
+        while cur is not None:
+            if name in cur.locals:
+                return cur.locals[name]
+            cur = cur.parent
+        return None
+
+    def has_const(self, name: str) -> bool:
+        cur: _CheckScope | None = self
+        while cur is not None:
+            if name in cur.consts:
+                return True
+            cur = cur.parent
+        return False
+
+    def has_word(self, name: str) -> bool:
+        cur: _CheckScope | None = self
+        while cur is not None:
+            if name in cur.words:
+                return True
+            cur = cur.parent
+        return False
+
+    def has_record(self, name: str) -> bool:
+        cur: _CheckScope | None = self
+        while cur is not None:
+            if name in cur.records:
+                return True
+            cur = cur.parent
+        return False
+
+
+def check_program(program: Program, *, source: str | None = None) -> list[StakError]:
+    """Run static scoping, mutability, and sanity checks on a parsed `Program`."""
+    errors: list[StakError] = []
+
+    def _err(
+        exc_cls: type[StakError],
+        msg: str,
+        span: Span,
+        *,
+        hint: str | None = None,
+    ) -> None:
+        errors.append(
+            exc_cls(
+                msg,
+                file=span.file,
+                line=span.line,
+                col=span.col,
+                hint=hint,
+                source=source,
+            )
+        )
+
+    def _check_seq(nodes: Sequence[Node], scope: _CheckScope) -> None:
+        # Pre-declare words and records in the block (and top-level constants/imports).
+        for node in nodes:
+            if isinstance(node, WordDef):
+                scope.words.add(node.name)
+            elif isinstance(node, RecordDef):
+                scope.records.add(node.name)
+            elif scope.is_module_top:
+                if isinstance(node, Bind) and node.mode == "const":
+                    scope.consts.add(node.name)
+                elif isinstance(node, (ImportStak, ImportPy)):
+                    scope.consts.add(node.alias)
+
+        for node in nodes:
+            _check_node(node, scope)
+
+    def _check_node(node: Node, scope: _CheckScope) -> None:
+        if isinstance(node, Literal):
+            return
+
+        if isinstance(node, InterpString):
+            for part in node.parts:
+                if not isinstance(part, str) and part:
+                    sub_scope = _CheckScope(
+                        parent=scope,
+                        in_word=scope.in_word,
+                        in_quot=scope.in_quot,
+                    )
+                    _check_seq(part, sub_scope)
+            return
+
+        if isinstance(node, (ListLit, MapLit)):
+            if node.items:
+                sub_scope = _CheckScope(
+                    parent=scope,
+                    in_word=scope.in_word,
+                    in_quot=scope.in_quot,
+                )
+                _check_seq(node.items, sub_scope)
+            return
+
+        if isinstance(node, Quotation):
+            q_scope = _CheckScope(parent=scope, in_word=scope.in_word, in_quot=True)
+            _check_seq(node.body, q_scope)
+            return
+
+        if isinstance(node, WordDef):
+            scope.words.add(node.name)
+            w_scope = _CheckScope(parent=scope, in_word=True, in_quot=True)
+            _check_seq(node.body, w_scope)
+            return
+
+        if isinstance(node, RecordDef):
+            scope.records.add(node.name)
+            seen: set[str] = set()
+            for f in node.fields:
+                if f in seen:
+                    _err(
+                        StakValueError,
+                        f"Duplicate record field name {f!r} in '{node.name}'.",
+                        node.span,
+                    )
+                seen.add(f)
+            return
+
+        if isinstance(node, (ImportStak, ImportPy)):
+            scope.consts.add(node.alias)
+            return
+
+        if isinstance(node, Bind):
+            if node.mode == "immut":
+                if node.name != "_":
+                    scope.locals[node.name] = False
+            elif node.mode == "mut":
+                if node.name != "_":
+                    scope.locals[node.name] = True
+            elif node.mode == "assign":
+                mut = scope.lookup_local(node.name)
+                if mut is None:
+                    _err(
+                        StakNameError,
+                        f"Undefined local '{node.name}'.",
+                        node.span,
+                        hint=undefined_name_hint(node.name, "local"),
+                    )
+                elif not mut:
+                    _err(
+                        StakMutabilityError,
+                        f"Cannot reassign immutable binding '{node.name}' with ':={node.name}'.",
+                        node.span,
+                        hint=f"Declare mutable locals with '::{node.name}' to allow reassignment via ':={node.name}'.",
+                    )
+            elif node.mode == "const":
+                scope.consts.add(node.name)
+            return
+
+        if isinstance(node, DestructList):
+            for target in node.targets:
+                if target != "_":
+                    scope.locals[target] = False
+            if node.rest is not None and node.rest != "_":
+                scope.locals[node.rest] = False
+            return
+
+        if isinstance(node, DestructMap):
+            for key in node.keys:
+                scope.locals[key] = False
+            return
+
+        if isinstance(node, VarRef):
+            if node.kind == "local":
+                if scope.lookup_local(node.name) is None:
+                    _err(
+                        StakNameError,
+                        f"Undefined local '{node.name}'.",
+                        node.span,
+                        hint=undefined_name_hint(node.name, "local"),
+                    )
+            elif node.kind == "const":
+                if not scope.has_const(node.name):
+                    _err(
+                        StakNameError,
+                        f"Undefined constant or module '{node.name}'.",
+                        node.span,
+                        hint=f"Bind '{node.name}' with ':{node.name}', '=> {node.name}', or '=% {node.name}'.",
+                    )
+            elif node.kind == "implicit":
+                if scope.lookup_local(node.name) is None and node.name not in _BUILTIN_IMPLICITS:
+                    _err(
+                        StakNameError,
+                        f"Undefined implicit variable '{node.name}'.",
+                        node.span,
+                        hint="Built-in implicits are '_args', '_env', '_cwd', '_i', '_err', and '_self'.",
+                    )
+            return
+
+        if isinstance(node, WordCall):
+            if not scope.has_word(node.name):
+                _err(
+                    StakNameError,
+                    f"Undefined word '{node.name}'.",
+                    node.span,
+                    hint=undefined_name_hint(node.name, "word"),
+                )
+            return
+
+        if isinstance(node, (QuoteRef, InvokeRef)):
+            if node.kind == "word":
+                if not scope.has_word(node.name):
+                    _err(
+                        StakNameError,
+                        f"Undefined word '{node.name}'.",
+                        node.span,
+                        hint=undefined_name_hint(node.name, "word"),
+                    )
+            elif node.kind == "local":
+                if scope.lookup_local(node.name) is None:
+                    _err(
+                        StakNameError,
+                        f"Undefined local '{node.name}'.",
+                        node.span,
+                        hint=undefined_name_hint(node.name, "local"),
+                    )
+            elif node.kind == "implicit":
+                if scope.lookup_local(node.name) is None and node.name not in _BUILTIN_IMPLICITS:
+                    _err(
+                        StakNameError,
+                        f"Undefined implicit variable '{node.name}'.",
+                        node.span,
+                    )
+            return
+
+        if isinstance(node, RecordOp):
+            if not scope.has_record(node.name):
+                _err(
+                    StakNameError,
+                    f"Undefined record '{node.name}'.",
+                    node.span,
+                    hint=undefined_name_hint(node.name, "record"),
+                )
+            return
+
+        if isinstance(node, QualOp):
+            if not scope.has_const(node.mod):
+                _err(
+                    StakNameError,
+                    f"Undefined module '{node.mod}' in '{node.mod}.{node.member}'.",
+                    node.span,
+                    hint=f"Import '{node.mod}' with '\"./path.sk\" => {node.mod}'.",
+                )
+            return
+
+        if isinstance(node, Op):
+            if node.symbol == "^!" and not scope.in_word and not scope.in_quot:
+                _err(
+                    StakRuntimeError,
+                    "Early return '^!' cannot be executed outside a named word.",
+                    node.span,
+                    hint="Use '^!' only inside a word defined with '[ ... ] =: WordName'.",
+                )
+            return
+
+    top_scope = _CheckScope(parent=None, is_module_top=True, in_word=False, in_quot=False)
+    _check_seq(program.items, top_scope)
+    return errors
+
+
+def check_source(source: str, *, file: str = "<stdin>") -> list[StakError]:
+    """Lex, parse, and statically validate Stak source text without executing it."""
+    program = parse(source, file=file)
+    return check_program(program, source=source)
+
+
+# ---------------------------------------------------------------------------
 # Public Compilation & Execution Entry Points
 # ---------------------------------------------------------------------------
 
@@ -832,9 +1167,17 @@ def compile_program(
     *,
     source: str | None = None,
     standalone: bool = False,
+    check_contracts: bool = True,
+    repl_locals: dict[str, tuple[list[Any], bool]] | None = None,
 ) -> CompiledModule:
     """Compile a parsed `Program` AST into a `CompiledModule`."""
-    return CodeGenerator().generate(program, source=source, standalone=standalone)
+    return CodeGenerator().generate(
+        program,
+        source=source,
+        standalone=standalone,
+        check_contracts=check_contracts,
+        repl_locals=repl_locals,
+    )
 
 
 def compile_source(
@@ -842,10 +1185,18 @@ def compile_source(
     *,
     file: str = "<stdin>",
     standalone: bool = False,
+    check_contracts: bool = True,
+    repl_locals: dict[str, tuple[list[Any], bool]] | None = None,
 ) -> CompiledModule:
     """Lex, parse, and compile Stak source text into Python 3 code."""
     program = parse(source, file=file)
-    return compile_program(program, source=source, standalone=standalone)
+    return compile_program(
+        program,
+        source=source,
+        standalone=standalone,
+        check_contracts=check_contracts,
+        repl_locals=repl_locals,
+    )
 
 
 def exec_compiled(
@@ -855,6 +1206,7 @@ def exec_compiled(
     mod_words: dict[str, StakQuotation] | None = None,
     mod_consts: dict[str, Any] | None = None,
     mod_records: dict[str, Any] | None = None,
+    mod_locals: dict[str, tuple[list[Any], bool]] | None = None,
 ) -> tuple[StakContext, StakModuleExports]:
     """Execute a `CompiledModule` in-process and return `(ctx, exports)`."""
     if ctx is None:
@@ -877,6 +1229,7 @@ def exec_compiled(
             mod_words=mod_words,
             mod_consts=mod_consts,
             mod_records=mod_records,
+            mod_locals=mod_locals,
         )
     finally:
         if tracked_entry is not None and tracked_entry in ctx.loader.loading:
@@ -892,21 +1245,25 @@ def run_source(
     mod_words: dict[str, StakQuotation] | None = None,
     mod_consts: dict[str, Any] | None = None,
     mod_records: dict[str, Any] | None = None,
+    mod_locals: dict[str, tuple[list[Any], bool]] | None = None,
 ) -> tuple[StakContext, StakModuleExports]:
     """Lex, parse, transpile, and execute Stak source text in-process."""
-    compiled = compile_source(source, file=file)
+    compiled = compile_source(source, file=file, repl_locals=mod_locals)
     return exec_compiled(
         compiled,
         ctx,
         mod_words=mod_words,
         mod_consts=mod_consts,
         mod_records=mod_records,
+        mod_locals=mod_locals,
     )
 
 
 __all__ = [
     "CodeGenerator",
     "CompiledModule",
+    "check_program",
+    "check_source",
     "compile_program",
     "compile_source",
     "exec_compiled",

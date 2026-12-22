@@ -1,0 +1,26 @@
+_args # 1 < [
+  "Usage: stak run logs.sk <logfile.json>" <!
+  1 !#
+] ?.
+
+_args 0 $ :path
+path $? ! [ "File not found: {path}" <! 1 !# ] ?.
+
+path $< %< :entries
+"Loaded {entries #} log entries." <<
+
+;; Count entries by level using a mutable map
+%{ } :counts
+entries [
+  .level :lvl
+  counts lvl lvl counts ~= [ counts lvl $ ] [ 0 ] ?: 1 + !:=
+] !:
+
+"Counts: {counts %>>}" <<
+
+;; Top 3 slowest ERROR entries
+entries
+  [ .level "ERROR" == ] ?~
+  [ .ms ] ^>
+  0 3 $:
+  [ :e "[{_i 1 +}] {e .ms}ms — {e .msg}" << ] !:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__ = "0.1.0"
+
 from .ast_nodes import (
     AttrOp,
     Bind,
@@ -31,9 +33,12 @@ from .ast_nodes import (
     WordDef,
     format_ast,
 )
+from .cli import build_parser, main as cli_main
 from .codegen import (
     CodeGenerator,
     CompiledModule,
+    check_program,
+    check_source,
     compile_program,
     compile_source,
     exec_compiled,
@@ -52,6 +57,7 @@ from .errors import (
     StakKeyError,
     StakMutabilityError,
     StakNameError,
+    StakPyError,
     StakRuntimeError,
     StakTypeError,
     StakUserError,
@@ -60,6 +66,7 @@ from .errors import (
 from .lexer import Lexer, classify_ident, tokenize
 from .loader import ModuleLoader, run_file
 from .parser import Parser, parse, parse_tokens
+from .repl import ReplSession, is_incomplete_input, run_repl
 from .runtime import (
     CORE_OP_FUNCTIONS,
     ContractSpec,
@@ -79,8 +86,6 @@ from .runtime import (
     stak_type_tag,
 )
 from .tokens import ExprChunk, LiteralChunk, Token, TokenType
-
-__version__ = "0.1.0"
 
 __all__ = [
     "AttrOp",
@@ -116,6 +121,7 @@ __all__ = [
     "QuoteRef",
     "RecordDef",
     "RecordOp",
+    "ReplSession",
     "Slot",
     "SlotSpec",
     "Span",
@@ -129,6 +135,7 @@ __all__ = [
     "StakModuleExports",
     "StakMutabilityError",
     "StakNameError",
+    "StakPyError",
     "StakQuotation",
     "StakRecord",
     "StakRecordType",
@@ -143,17 +150,23 @@ __all__ = [
     "WordCall",
     "WordDef",
     "__version__",
+    "build_parser",
+    "check_program",
+    "check_source",
     "classify_ident",
+    "cli_main",
     "compile_program",
     "compile_source",
     "exec_compiled",
     "format_ast",
+    "is_incomplete_input",
     "is_stak_float",
     "is_stak_int",
     "is_stak_num",
     "parse",
     "parse_tokens",
     "run_file",
+    "run_repl",
     "run_source",
     "stak_eq",
     "stak_repr",

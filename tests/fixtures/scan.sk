@@ -1,0 +1,13 @@
+"./text.sk" => TEXT
+
+_args # 0 > [ _args 0 $ ] [ _cwd ] ?: :dir
+dir $* [ '\.sk$' /? ] ?~ :files
+
+files [
+  :name
+  dir name $/ $< TEXT.FindTodos :hits
+  hits # 0 > [
+    "=== {name} ({hits #}) ===" <<
+    hits [ :h "  {h}" << ] !:
+  ] ?.
+] !:

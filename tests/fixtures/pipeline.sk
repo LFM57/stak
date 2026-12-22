@@ -1,0 +1,17 @@
+{
+  %{ "name" "Ada"   "age" 36 }
+  %{ "name" "Lin"   "age" 15 }
+  %{ "name" "Grace" "age" 42 }
+  %{ "name" "Alan"  "age" 29 }
+} :users
+
+;; Filter adults, sort descending by age
+users [ .age 18 >= ] ?~ [ .age ] ^> :adults
+
+;; Format labels and join with ", "
+adults [ :u "{u .name} ({u .age})" ] ~: ", " ++ :summary
+"Adults: {summary}" <<
+
+;; Average age using fold (/)
+adults [ .age ] ~: 0 [ + ] / adults # / :avg
+"Average age: {avg}" <<

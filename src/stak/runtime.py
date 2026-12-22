@@ -26,6 +26,7 @@ from .errors import (
     StakKeyError,
     StakMutabilityError,
     StakNameError,
+    StakPyError,
     StakRuntimeError,
     StakTypeError,
     StakUserError,
@@ -769,10 +770,53 @@ class StakContext:
 # ---------------------------------------------------------------------------
 
 
-def raise_name_error(ctx: StakContext, name: str, kind: str, loc: Span) -> None:
-    hint = None
+_ENGLISH_BOOL_NULL_HINTS = {"true", "false", "null", "none", "nil"}
+_ENGLISH_KEYWORD_HINTS = {
+    "if",
+    "else",
+    "elif",
+    "def",
+    "fn",
+    "func",
+    "function",
+    "while",
+    "for",
+    "return",
+    "let",
+    "var",
+    "const",
+    "import",
+    "try",
+    "catch",
+    "throw",
+    "and",
+    "or",
+    "not",
+    "print",
+}
+
+
+def undefined_name_hint(name: str, kind: str) -> str | None:
+    """Return a helpful plain-English hint for common undefined names."""
     if name == "_self":
-        hint = "'_self' is only available inside a word or quotation."
+        return "'_self' is only available inside a word or quotation."
+    if kind == "local":
+        if name in _ENGLISH_BOOL_NULL_HINTS:
+            return "Did you mean '#1' (true), '#0' (false), or '#_' (null)?"
+        if name in _ENGLISH_KEYWORD_HINTS:
+            return (
+                "Stak has no English keywords — use '?:' (if/else), '=:' (define), "
+                "'@:' (while), '!:' (each), '^!' (return), '<<' (print)."
+            )
+    if kind == "word":
+        return f"Define '{name}' with '[ ... ] =: {name}' before calling it."
+    if kind == "record":
+        return f"Define record '{name}' with '{{ \"field\" ... }} ^= {name}' before using it."
+    return None
+
+
+def raise_name_error(ctx: StakContext, name: str, kind: str, loc: Span) -> None:
+    hint = undefined_name_hint(name, kind)
     raise ctx.make_error(
         StakNameError,
         f"Undefined {kind} '{name}'.",
@@ -1257,10 +1301,37 @@ def _validate_py_kwargs(ctx: StakContext, kwargs: Any, op_label: str, loc: Span)
     return kwargs
 
 
+def _call_py_ffi(
+    ctx: StakContext,
+    fn: Callable[..., Any],
+    args: list[Any],
+    kwargs: dict[str, Any] | None,
+    loc: Span,
+) -> Any:
+    """Invoke a Python callable across FFI, wrapping raw Python exceptions with Stak diagnostics."""
+    try:
+        if kwargs is None:
+            return fn(*args)
+        return fn(*args, **kwargs)
+    except (StakError, _StakReturn):
+        raise
+    except Exception as exc:
+        raise StakPyError(
+            str(exc) or type(exc).__name__,
+            py_kind=type(exc).__name__,
+            file=loc.file,
+            line=loc.line,
+            col=loc.col,
+            source=ctx._get_source(loc.file),
+            stack_snapshot=ctx.snapshot_stack(),
+            call_trace=list(ctx.call_stack),
+        ) from exc
+
+
 def method_call_0(ctx: StakContext, name: str, loc: Span) -> None:
     obj = ctx.pop(loc, f".{name}>")
     fn = _resolve_py_method(ctx, obj, name, ">", loc)
-    ctx.push(fn())
+    ctx.push(_call_py_ffi(ctx, fn, [], None, loc))
 
 
 def method_call_n(ctx: StakContext, name: str, loc: Span) -> None:
@@ -1268,7 +1339,7 @@ def method_call_n(ctx: StakContext, name: str, loc: Span) -> None:
     args_val, obj = ctx.pop_n(2, loc, op_label)
     args = _validate_py_args(ctx, args_val, op_label, loc)
     fn = _resolve_py_method(ctx, obj, name, ">>", loc)
-    ctx.push(fn(*args))
+    ctx.push(_call_py_ffi(ctx, fn, args, None, loc))
 
 
 def method_call_kw(ctx: StakContext, name: str, loc: Span) -> None:
@@ -1277,7 +1348,7 @@ def method_call_kw(ctx: StakContext, name: str, loc: Span) -> None:
     args = _validate_py_args(ctx, args_val, op_label, loc)
     kwargs = _validate_py_kwargs(ctx, kwargs_val, op_label, loc)
     fn = _resolve_py_method(ctx, obj, name, "%>", loc)
-    ctx.push(fn(*args, **kwargs))
+    ctx.push(_call_py_ffi(ctx, fn, args, kwargs, loc))
 
 
 def op_py_call(ctx: StakContext, loc: Span) -> None:
@@ -1289,7 +1360,7 @@ def op_py_call(ctx: StakContext, loc: Span) -> None:
             f"Cannot call <{stak_type_tag(fn)}> with '@>'; expected a callable Python object.",
             loc,
         )
-    ctx.push(fn(*args))
+    ctx.push(_call_py_ffi(ctx, fn, args, None, loc))
 
 
 def op_py_call_kw(ctx: StakContext, loc: Span) -> None:
@@ -1302,7 +1373,7 @@ def op_py_call_kw(ctx: StakContext, loc: Span) -> None:
             f"Cannot call <{stak_type_tag(fn)}> with '@%>'; expected a callable Python object.",
             loc,
         )
-    ctx.push(fn(*args, **kwargs))
+    ctx.push(_call_py_ffi(ctx, fn, args, kwargs, loc))
 
 
 # ---------------------------------------------------------------------------
@@ -2948,9 +3019,12 @@ def run_module_fn(
     mod_words: dict[str, StakQuotation] | None = None,
     mod_consts: dict[str, Any] | None = None,
     mod_records: dict[str, Any] | None = None,
+    mod_locals: dict[str, tuple[list[Any], bool]] | None = None,
 ) -> StakModuleExports:
     """Execute a compiled `_stak_module` function, converting top-level `^!` to `StakRuntimeError`."""
     try:
+        if mod_locals is not None:
+            return module_fn(ctx, mod_words, mod_consts, mod_records, mod_locals)
         return module_fn(ctx, mod_words, mod_consts, mod_records)
     except _StakReturn as ret:
         raise ctx.make_error(
@@ -3009,4 +3083,5 @@ __all__ = [
     "stak_str",
     "stak_truthy",
     "stak_type_tag",
+    "undefined_name_hint",
 ]

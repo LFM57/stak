@@ -1,0 +1,36 @@
+{ } :mem   ;; mutable stack list (mutated explicitly with !<+ and !<-)
+
+[
+  :tok
+  tok '^-?[0-9]+(\.[0-9]+)?$' /? [
+    mem tok >f !<+ ^!
+  ] ?.
+
+  ;; Binary ops pop b then a from mem
+  mem # 2 < [ "Not enough operands for '{tok}'" !! ] ?.
+  mem !<- :b
+  mem !<- :a
+
+  tok "+" == [ mem a b + !<+ ^! ] ?.
+  tok "-" == [ mem a b - !<+ ^! ] ?.
+  tok "*" == [ mem a b * !<+ ^! ] ?.
+  tok "/" == [ mem a b / !<+ ^! ] ?.
+  "Unknown operator: {tok}" !!
+] ( tok:str -- ) =: EvalTok
+
+"RPN Calculator (type 'q' to quit)" <<
+#1 ::running
+
+[ running ] [
+  "calc> " ?>p :line
+  line #_ == line "q" == || [
+    #0 :=running
+  ] [
+    [
+      line ~| '\s+' /| [ # 0 > ] ?~ [ EvalTok ] !:
+      "  => {mem}" <<
+    ] [
+      "Error: {_err .msg}" <!
+    ] !?
+  ] ?:
+] @:

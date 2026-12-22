@@ -1,0 +1,11 @@
+;; Convert an integer to its FizzBuzz label
+[
+  :n
+  n 15 % 0 == [ "FizzBuzz" ] [
+    n 3 % 0 == [ "Fizz" ] [
+      n 5 % 0 == [ "Buzz" ] [ n >s ] ?:
+    ] ?:
+  ] ?:
+] ( n:int -- label:str ) =: FizzLabel
+
+1 30 ..= [ FizzLabel << ] !:

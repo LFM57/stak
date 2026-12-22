@@ -1,0 +1,17 @@
+"datetime"    =% DT
+"collections" =% COLL
+"re"          =% RE
+
+;; Current UTC timestamp via chained 0-arg Python methods
+DT .datetime .now> .isoformat> :now
+"Timestamp: {now}" <<
+
+;; Word frequency using Python's collections.Counter
+"the quick brown fox jumps over the lazy dog the fox" " " / :words
+{ words } COLL .Counter>> :counter
+{ 3 } counter .most_common>> <<
+
+;; Pass a Stak quotation directly as a Python re.sub replacement callback!
+;; Python calls the quotation with 1 arg (the re.Match object); we return uppercase match.
+{ '[a-z]+' [ .group> ~^ ] "hello stak 123 world" } RE .sub>> <<
+;; Prints: HELLO STAK 123 WORLD

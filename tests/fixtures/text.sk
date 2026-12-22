@@ -1,0 +1,11 @@
+;; Exported constant & helper word
+'TODO:\s*(.+)$' :TODO_PAT
+
+[
+  :content
+  content "\n" /
+  [ :line
+    line TODO_PAT /? [ "{_i 1 +}: {line ~|}" ] [ #_ ] ?:
+  ] ~:
+  [ #_ != ] ?~
+] ( content:str -- hits:list ) =: FindTodos

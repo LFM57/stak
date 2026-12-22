@@ -1,0 +1,27 @@
+{ "x" "y" } ^= Vec
+"math" =% MATH
+
+;; Add two Vec records (returns new Vec)
+[
+  :b :a
+  a .x b .x +
+  a .y b .y +
+  ^Vec
+] ( a:Vec b:Vec -- sum:Vec ) =: VecAdd
+
+;; Euclidean norm via Python's math.sqrt
+[
+  :v
+  v .x 2 ** v .y 2 ** + :sq
+  { sq } MATH .sqrt>>
+] ( v:Vec -- len:float ) =: Norm
+
+1 2 ^Vec 2 2 ^Vec VecAdd :p
+"p = {p}, |p| = {p Norm}" <<    ;; p = ^Vec{x=3, y=4}, |p| = 5.0
+
+;; Closure counter using a captured mutable local
+[ 0 ::n [ n 1 + .. :=n ] ] ( -- tick:quot ) =: MakeCounter
+MakeCounter :next
+@next <<   ;; 1
+@next <<   ;; 2
+@next <<   ;; 3
