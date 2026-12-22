@@ -58,6 +58,7 @@ from .errors import (
     StakValueError,
 )
 from .lexer import Lexer, classify_ident, tokenize
+from .loader import ModuleLoader, run_file
 from .parser import Parser, parse, parse_tokens
 from .runtime import (
     CORE_OP_FUNCTIONS,
@@ -104,6 +105,7 @@ __all__ = [
     "LiteralChunk",
     "MapLit",
     "MethodCall",
+    "ModuleLoader",
     "Node",
     "Op",
     "ParseError",
@@ -151,6 +153,7 @@ __all__ = [
     "is_stak_num",
     "parse",
     "parse_tokens",
+    "run_file",
     "run_source",
     "stak_eq",
     "stak_repr",

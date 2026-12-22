@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -9,9 +10,10 @@ import re
 import subprocess
 import sys
 import time
+import types
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import TYPE_CHECKING, Any, Callable, TextIO
 
 from .errors import (
     CallFrame,
@@ -20,6 +22,7 @@ from .errors import (
     StackUnderflowError,
     StakError,
     StakIOError,
+    StakImportError,
     StakKeyError,
     StakMutabilityError,
     StakNameError,
@@ -28,6 +31,9 @@ from .errors import (
     StakUserError,
     StakValueError,
 )
+
+if TYPE_CHECKING:
+    from .loader import ModuleLoader
 
 _RECORD_FIELD_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
@@ -94,7 +100,7 @@ def stak_truthy(v: Any) -> bool:
         return False
     if v is True:
         return True
-    if isinstance(v, (StakQuotation, StakRecord)):
+    if isinstance(v, (StakQuotation, StakRecord, StakModuleExports)):
         return True
     return bool(v)
 
@@ -105,6 +111,8 @@ def stak_eq(a: Any, b: Any) -> bool:
         return type(a) is bool and type(b) is bool and a is b
     if a is None or b is None:
         return a is None and b is None
+    if isinstance(a, StakModuleExports) or isinstance(b, StakModuleExports):
+        return a is b
     if isinstance(a, StakRecord) or isinstance(b, StakRecord):
         if not (isinstance(a, StakRecord) and isinstance(b, StakRecord)):
             return False
@@ -168,6 +176,8 @@ def stak_repr(v: Any, _seen: set[int] | None = None) -> str:
         return str(v)
     if isinstance(v, StakQuotation):
         return f"<quot {v.name}>"
+    if isinstance(v, StakModuleExports):
+        return f"<module {v.name}>"
     if isinstance(v, StakRecord):
         seen = set() if _seen is None else _seen
         obj_id = id(v)
@@ -209,7 +219,9 @@ def stak_str(v: Any) -> str:
     """Human-readable Stak string representation (`>s`, interpolation, console I/O)."""
     if type(v) is str:
         return v
-    return stak_repr(v)
+    if isinstance(v, (bool, int, float, list, dict, StakQuotation, StakRecord, StakModuleExports)) or v is None:
+        return stak_repr(v)
+    return str(v)
 
 
 # ---------------------------------------------------------------------------
@@ -452,12 +464,16 @@ class StakModuleExports:
     words: dict[str, StakQuotation] = field(default_factory=dict)
     consts: dict[str, Any] = field(default_factory=dict)
     records: dict[str, StakRecordType] = field(default_factory=dict)
+    name: str = "<module>"
+
+    def __repr__(self) -> str:
+        return f"<module {self.name}>"
 
 
 class StakQuotation:
     """First-class executable quotation closure or named word."""
 
-    __slots__ = ("fn", "name", "contract", "is_word", "def_loc")
+    __slots__ = ("fn", "name", "contract", "is_word", "def_loc", "ctx")
 
     def __init__(
         self,
@@ -467,18 +483,39 @@ class StakQuotation:
         contract: ContractSpec | None = None,
         is_word: bool = False,
         def_loc: Span | None = None,
+        ctx: StakContext | None = None,
     ) -> None:
         self.fn = fn
         self.name = name
         self.contract = contract
         self.is_word = is_word
         self.def_loc = def_loc
+        self.ctx = ctx
 
     def __bool__(self) -> bool:
         return True
 
     def __repr__(self) -> str:
         return f"<quot {self.name}>"
+
+    def __call__(self, *args: Any) -> Any:
+        """Python FFI callback adapter: run on a fresh sub-stack initialized with `args`."""
+        cb_ctx = self.ctx if self.ctx is not None else StakContext()
+        call_loc = self.def_loc if self.def_loc is not None else Span("<py-callback>", 0, 0)
+        saved_word_depth = cb_ctx.word_depth
+        cb_ctx.word_depth = 0
+        try:
+            sub = cb_ctx.eval_substack(
+                lambda c: self.invoke(c, call_loc),
+                initial=list(args),
+            )
+        finally:
+            cb_ctx.word_depth = saved_word_depth
+        if len(sub) == 0:
+            return None
+        if len(sub) == 1:
+            return sub[0]
+        return tuple(sub)
 
     def invoke(self, ctx: StakContext, call_loc: Span, *, bind_self: bool = True) -> None:
         """Execute this quotation or named word against `ctx`."""
@@ -539,6 +576,7 @@ class StakContext:
         stderr: TextIO | None = None,
         stdin: TextIO | None = None,
         sources: dict[str, str] | None = None,
+        loader: ModuleLoader | None = None,
     ) -> None:
         self.stack: list[Any] = []
         self.call_stack: list[CallFrame] = []
@@ -551,6 +589,19 @@ class StakContext:
         self.stderr: TextIO = sys.stderr if stderr is None else stderr
         self.stdin: TextIO = sys.stdin if stdin is None else stdin
         self.sources: dict[str, str] = dict(sources) if sources is not None else {}
+        self._loader: ModuleLoader | None = loader
+
+    @property
+    def loader(self) -> ModuleLoader:
+        if self._loader is None:
+            from .loader import ModuleLoader
+
+            self._loader = ModuleLoader()
+        return self._loader
+
+    @loader.setter
+    def loader(self, value: ModuleLoader) -> None:
+        self._loader = value
 
     def register_source(self, file: str, source: str | None) -> None:
         if source is not None:
@@ -943,6 +994,23 @@ def attr_get(ctx: StakContext, name: str, loc: Span) -> None:
             )
         ctx.push(obj._values[name])
         return
+    if isinstance(obj, StakModuleExports):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot use spaced '.{name}' on Stak module '{obj.name}'.",
+            loc,
+            hint=f"Access Stak module exports without whitespace: 'MOD.{name}'.",
+        )
+    if stak_type_tag(obj) == "py":
+        try:
+            ctx.push(getattr(obj, name))
+        except AttributeError:
+            raise ctx.make_error(
+                StakKeyError,
+                f"Python object of type '{type(obj).__name__}' has no attribute {name!r} for '.{name}'.",
+                loc,
+            ) from None
+        return
     raise ctx.make_error(
         StakTypeError,
         f"Cannot read '.{name}' from <{stak_type_tag(obj)}>.",
@@ -966,10 +1034,14 @@ def attr_set(ctx: StakContext, name: str, loc: Span) -> None:
             )
         ctx.push(obj.copy_with(name, val))
         return
+    hint = None
+    if stak_type_tag(obj) == "py":
+        hint = f"Use '.!{name}' to mutate an attribute on a Python object in place."
     raise ctx.make_error(
         StakTypeError,
         f"Cannot apply '.={name}' to <{stak_type_tag(obj)}>.",
         loc,
+        hint=hint,
     )
 
 
@@ -987,11 +1059,250 @@ def attr_mut(ctx: StakContext, name: str, loc: Span) -> None:
             )
         obj._values[name] = val
         return
+    if isinstance(obj, StakModuleExports):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot mutate attribute '.!{name}' on Stak module '{obj.name}'.",
+            loc,
+        )
+    if stak_type_tag(obj) == "py":
+        try:
+            setattr(obj, name, val)
+        except AttributeError as exc:
+            raise ctx.make_error(
+                StakKeyError,
+                f"Cannot set attribute {name!r} on Python object of type '{type(obj).__name__}': {exc}",
+                loc,
+            ) from None
+        except TypeError as exc:
+            raise ctx.make_error(
+                StakTypeError,
+                f"Cannot set attribute {name!r} on Python object of type '{type(obj).__name__}': {exc}",
+                loc,
+            ) from None
+        return
     raise ctx.make_error(
         StakTypeError,
         f"Cannot apply '.!{name}' to <{stak_type_tag(obj)}>.",
         loc,
     )
+
+
+# ---------------------------------------------------------------------------
+# Module Imports (`=>`, `=%`), Qualified Access & Python 3 FFI Bridge
+# ---------------------------------------------------------------------------
+
+
+def import_stak(
+    ctx: StakContext,
+    path: str,
+    importer_file: str,
+    loc: Span,
+) -> StakModuleExports:
+    """Import a local Stak `.sk` module via `ctx.loader`."""
+    return ctx.loader.load(ctx, path, importer_file, loc)
+
+
+def import_py(ctx: StakContext, module_name: str, loc: Span) -> types.ModuleType:
+    """Import a Python 3 module via `importlib.import_module`."""
+    try:
+        return importlib.import_module(module_name)
+    except (ImportError, ValueError) as exc:
+        raise ctx.make_error(
+            StakImportError,
+            f"Failed to import Python module {module_name!r}: {exc}",
+            loc,
+        ) from None
+
+
+def _require_stak_module(
+    ctx: StakContext,
+    val: Any,
+    alias: str,
+    member: str,
+    loc: Span,
+) -> StakModuleExports:
+    if isinstance(val, StakModuleExports):
+        return val
+    hint = None
+    if isinstance(val, types.ModuleType):
+        hint = (
+            f"'{alias}' is a Python module imported with '=%'; access its members with "
+            f"whitespace-separated '.attr' or '.fn>' / '.fn>>' (e.g. '{alias} .{member}')."
+        )
+    raise ctx.make_error(
+        StakTypeError,
+        f"Cannot access '{alias}.{member}': '{alias}' is <{stak_type_tag(val)}>, not a Stak module.",
+        loc,
+        hint=hint,
+    )
+
+
+def qual_word(ctx: StakContext, mod_val: Any, alias: str, member: str, loc: Span) -> None:
+    mod = _require_stak_module(ctx, mod_val, alias, member, loc)
+    word = mod.words.get(member)
+    if word is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Stak module '{alias}' has no exported word '{member}'.",
+            loc,
+        )
+    word.invoke(ctx, loc)
+
+
+def qual_const(ctx: StakContext, mod_val: Any, alias: str, member: str, loc: Span) -> None:
+    mod = _require_stak_module(ctx, mod_val, alias, member, loc)
+    if member not in mod.consts:
+        raise ctx.make_error(
+            StakNameError,
+            f"Stak module '{alias}' has no exported constant '{member}'.",
+            loc,
+        )
+    ctx.push(mod.consts[member])
+
+
+def qual_ref(ctx: StakContext, mod_val: Any, alias: str, member: str, loc: Span) -> None:
+    mod = _require_stak_module(ctx, mod_val, alias, member, loc)
+    word = mod.words.get(member)
+    if word is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Stak module '{alias}' has no exported word '{member}' for '{alias}.&{member}'.",
+            loc,
+        )
+    ctx.push(word)
+
+
+def qual_rec_new(ctx: StakContext, mod_val: Any, alias: str, member: str, loc: Span) -> None:
+    mod = _require_stak_module(ctx, mod_val, alias, member, loc)
+    rec_type = mod.records.get(member)
+    if rec_type is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Stak module '{alias}' has no exported record '{member}' for '{alias}.^{member}'.",
+            loc,
+        )
+    record_new(ctx, rec_type, loc)
+
+
+def qual_rec_is(ctx: StakContext, mod_val: Any, alias: str, member: str, loc: Span) -> None:
+    mod = _require_stak_module(ctx, mod_val, alias, member, loc)
+    rec_type = mod.records.get(member)
+    if rec_type is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Stak module '{alias}' has no exported record '{member}' for '{alias}.?{member}'.",
+            loc,
+        )
+    record_is(ctx, rec_type, loc)
+
+
+def _resolve_py_method(
+    ctx: StakContext,
+    obj: Any,
+    name: str,
+    suffix: str,
+    loc: Span,
+) -> Callable[..., Any]:
+    op_label = f".{name}{suffix}"
+    if isinstance(obj, StakModuleExports):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot call Python method '{op_label}' on Stak module '{obj.name}'.",
+            loc,
+            hint=f"Call exported Stak module words directly without space or '>': 'MOD.{name}'.",
+        )
+    try:
+        attr = getattr(obj, name)
+    except AttributeError:
+        raise ctx.make_error(
+            StakKeyError,
+            f"Object of type '{type(obj).__name__}' has no attribute {name!r} for '{op_label}'.",
+            loc,
+        ) from None
+    if not callable(attr):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Attribute {name!r} on '{type(obj).__name__}' is not callable for '{op_label}'.",
+            loc,
+            hint=f"Use '.{name}' without '{suffix}' to read a non-callable attribute.",
+        )
+    return attr
+
+
+def _validate_py_args(ctx: StakContext, args: Any, op_label: str, loc: Span) -> list[Any]:
+    if not isinstance(args, list):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Python call '{op_label}' expected a <list> of positional arguments, got <{stak_type_tag(args)}>.",
+            loc,
+        )
+    return args
+
+
+def _validate_py_kwargs(ctx: StakContext, kwargs: Any, op_label: str, loc: Span) -> dict[str, Any]:
+    if not isinstance(kwargs, dict):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Python call '{op_label}' expected a <map> of keyword arguments, got <{stak_type_tag(kwargs)}>.",
+            loc,
+        )
+    for k in kwargs:
+        if type(k) is not str:
+            raise ctx.make_error(
+                StakTypeError,
+                f"Python call '{op_label}' keyword argument keys must be <str>, got <{stak_type_tag(k)}>.",
+                loc,
+            )
+    return kwargs
+
+
+def method_call_0(ctx: StakContext, name: str, loc: Span) -> None:
+    obj = ctx.pop(loc, f".{name}>")
+    fn = _resolve_py_method(ctx, obj, name, ">", loc)
+    ctx.push(fn())
+
+
+def method_call_n(ctx: StakContext, name: str, loc: Span) -> None:
+    op_label = f".{name}>>"
+    args_val, obj = ctx.pop_n(2, loc, op_label)
+    args = _validate_py_args(ctx, args_val, op_label, loc)
+    fn = _resolve_py_method(ctx, obj, name, ">>", loc)
+    ctx.push(fn(*args))
+
+
+def method_call_kw(ctx: StakContext, name: str, loc: Span) -> None:
+    op_label = f".{name}%>"
+    args_val, kwargs_val, obj = ctx.pop_n(3, loc, op_label)
+    args = _validate_py_args(ctx, args_val, op_label, loc)
+    kwargs = _validate_py_kwargs(ctx, kwargs_val, op_label, loc)
+    fn = _resolve_py_method(ctx, obj, name, "%>", loc)
+    ctx.push(fn(*args, **kwargs))
+
+
+def op_py_call(ctx: StakContext, loc: Span) -> None:
+    args_val, fn = ctx.pop_n(2, loc, "@>")
+    args = _validate_py_args(ctx, args_val, "@>", loc)
+    if not callable(fn):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot call <{stak_type_tag(fn)}> with '@>'; expected a callable Python object.",
+            loc,
+        )
+    ctx.push(fn(*args))
+
+
+def op_py_call_kw(ctx: StakContext, loc: Span) -> None:
+    args_val, kwargs_val, fn = ctx.pop_n(3, loc, "@%>")
+    args = _validate_py_args(ctx, args_val, "@%>", loc)
+    kwargs = _validate_py_kwargs(ctx, kwargs_val, "@%>", loc)
+    if not callable(fn):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot call <{stak_type_tag(fn)}> with '@%>'; expected a callable Python object.",
+            loc,
+        )
+    ctx.push(fn(*args, **kwargs))
 
 
 # ---------------------------------------------------------------------------
@@ -2624,6 +2935,9 @@ CORE_OP_FUNCTIONS: dict[str, str] = {
     "!$?": "op_sh_capture",
     "!#": "op_exit",
     "!~": "op_sleep",
+    # Python 3 FFI bare callable invocation
+    "@>": "op_py_call",
+    "@%>": "op_py_call_kw",
 }
 
 
@@ -2667,12 +2981,24 @@ __all__ = [
     "get_local_word",
     "get_record",
     "get_word",
+    "import_py",
+    "import_stak",
     "invoke_value",
     "is_stak_float",
     "is_stak_int",
     "is_stak_num",
     "make_record_type",
+    "method_call_0",
+    "method_call_kw",
+    "method_call_n",
     "not_implemented",
+    "op_py_call",
+    "op_py_call_kw",
+    "qual_const",
+    "qual_rec_is",
+    "qual_rec_new",
+    "qual_ref",
+    "qual_word",
     "raise_mutability_error",
     "raise_name_error",
     "record_is",

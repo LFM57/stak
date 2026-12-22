@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Sequence
 
 from .ast_nodes import (
@@ -329,11 +330,24 @@ class CodeGenerator:
             self._emit_op(node, out, indent)
             return
 
-        # Milestone 5 AST nodes (imports, Python method calls, qualified module ops)
-        if isinstance(node, (ImportStak, ImportPy, MethodCall, QualOp)):
+        if isinstance(node, ImportStak):
+            self._emit_import_stak(node, scope, out, indent)
+            return
+
+        if isinstance(node, ImportPy):
+            self._emit_import_py(node, scope, out, indent)
+            return
+
+        if isinstance(node, MethodCall):
             loc_i = self._loc_id(node.span)
-            feature = type(node).__name__
-            out.append(f"{pad}_rt.not_implemented(_ctx, {feature!r}, _L[{loc_i}])")
+            fn_name = {"0": "method_call_0", "n": "method_call_n", "kw": "method_call_kw"}[
+                node.arity
+            ]
+            out.append(f"{pad}_rt.{fn_name}(_ctx, {node.name!r}, _L[{loc_i}])")
+            return
+
+        if isinstance(node, QualOp):
+            self._emit_qual_op(node, scope, out, indent)
             return
 
         raise TypeError(f"Unsupported AST node in codegen: {node!r}")
@@ -449,7 +463,7 @@ class CodeGenerator:
             out.append(f"{pad}    pass")
         contract_expr = self._format_contract_expr(node.contract)
         out.append(
-            f"{pad}_ctx.push(_rt.StakQuotation({q_fn}, name='<quot>', contract={contract_expr}, is_word=False, def_loc=_L[{loc_i}]))"
+            f"{pad}_ctx.push(_rt.StakQuotation({q_fn}, name='<quot>', contract={contract_expr}, is_word=False, def_loc=_L[{loc_i}], ctx=_ctx))"
         )
 
     def _emit_word_def(
@@ -471,7 +485,7 @@ class CodeGenerator:
 
         contract_expr = self._format_contract_expr(node.contract)
         quot_expr = (
-            f"_rt.StakQuotation({w_fn}, name={node.name!r}, contract={contract_expr}, is_word=True, def_loc=_L[{loc_i}])"
+            f"_rt.StakQuotation({w_fn}, name={node.name!r}, contract={contract_expr}, is_word=True, def_loc=_L[{loc_i}], ctx=_ctx)"
         )
         if scope.is_module_top:
             scope.words[node.name] = _WordBinding(py_cell=None)
@@ -625,6 +639,67 @@ class CodeGenerator:
             scope.locals[key] = _LocalBinding(py_name=py_name, mutable=False)
             out.append(f"{pad}{py_name} = {tmp}[{idx}]")
 
+    def _const_lookup_expr(self, name: str, scope: _Scope, loc_i: int) -> str:
+        cb = scope.lookup_const(name)
+        if cb is not None:
+            return cb.py_name
+        return f"_rt.get_const(_ctx, _mod_consts, {name!r}, _L[{loc_i}])"
+
+    def _emit_import_stak(
+        self,
+        node: ImportStak,
+        scope: _Scope,
+        out: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        loc_i = self._loc_id(node.span)
+        expr = f"_rt.import_stak(_ctx, {node.path!r}, __STAK_FILE__, _L[{loc_i}])"
+        if scope.is_module_top:
+            out.append(f"{pad}_mod_consts[{node.alias!r}] = {expr}")
+        else:
+            py_name = self._fresh(f"_c_{node.alias}")
+            scope.consts[node.alias] = _ConstBinding(py_name=py_name)
+            out.append(f"{pad}{py_name} = {expr}")
+
+    def _emit_import_py(
+        self,
+        node: ImportPy,
+        scope: _Scope,
+        out: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        loc_i = self._loc_id(node.span)
+        expr = f"_rt.import_py(_ctx, {node.module!r}, _L[{loc_i}])"
+        if scope.is_module_top:
+            out.append(f"{pad}_mod_consts[{node.alias!r}] = {expr}")
+        else:
+            py_name = self._fresh(f"_c_{node.alias}")
+            scope.consts[node.alias] = _ConstBinding(py_name=py_name)
+            out.append(f"{pad}{py_name} = {expr}")
+
+    def _emit_qual_op(
+        self,
+        node: QualOp,
+        scope: _Scope,
+        out: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        loc_i = self._loc_id(node.span)
+        mod_expr = self._const_lookup_expr(node.mod, scope, loc_i)
+        fn_name = {
+            "word": "qual_word",
+            "const": "qual_const",
+            "ref": "qual_ref",
+            "rec_new": "qual_rec_new",
+            "rec_is": "qual_rec_is",
+        }[node.mode]
+        out.append(
+            f"{pad}_rt.{fn_name}(_ctx, {mod_expr}, {node.mod!r}, {node.member!r}, _L[{loc_i}])"
+        )
+
     def _emit_var_ref(
         self,
         node: VarRef,
@@ -647,13 +722,7 @@ class CodeGenerator:
             return
 
         if node.kind == "const":
-            cb = scope.lookup_const(node.name)
-            if cb is not None:
-                out.append(f"{pad}_ctx.push({cb.py_name})")
-            else:
-                out.append(
-                    f"{pad}_ctx.push(_rt.get_const(_ctx, _mod_consts, {node.name!r}, _L[{loc_i}]))"
-                )
+            out.append(f"{pad}_ctx.push({self._const_lookup_expr(node.name, scope, loc_i)})")
             return
 
         if node.kind == "implicit":
@@ -795,13 +864,23 @@ def exec_compiled(
     code_obj = compile(compiled.python_source, f"<stak:{compiled.file}>", "exec")
     exec(code_obj, namespace)
     module_fn = namespace["_stak_module"]
-    exports = run_module_fn(
-        module_fn,
-        ctx,
-        mod_words=mod_words,
-        mod_consts=mod_consts,
-        mod_records=mod_records,
-    )
+    tracked_entry: str | None = None
+    if compiled.file and not compiled.file.startswith("<") and os.path.isfile(compiled.file):
+        canon = os.path.realpath(compiled.file)
+        if canon not in ctx.loader.loading:
+            ctx.loader.loading.append(canon)
+            tracked_entry = canon
+    try:
+        exports = run_module_fn(
+            module_fn,
+            ctx,
+            mod_words=mod_words,
+            mod_consts=mod_consts,
+            mod_records=mod_records,
+        )
+    finally:
+        if tracked_entry is not None and tracked_entry in ctx.loader.loading:
+            ctx.loader.loading.remove(tracked_entry)
     return ctx, exports
 
 
