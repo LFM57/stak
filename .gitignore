@@ -1,0 +1,26 @@
+# Agent handoff docs (local working notes)
+ROADMAP.md
+DOCS.md
+PROBLEMS.md
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Generated transpiler output
+.stak-cache/
+*.sk.py
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
