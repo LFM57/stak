@@ -2,6 +2,35 @@
 
 from __future__ import annotations
 
+from .ast_nodes import (
+    AttrOp,
+    Bind,
+    Contract,
+    DestructList,
+    DestructMap,
+    ImportPy,
+    ImportStak,
+    InterpString,
+    InvokeRef,
+    ListLit,
+    Literal,
+    MapLit,
+    MethodCall,
+    Node,
+    Op,
+    Program,
+    QualOp,
+    Quotation,
+    QuoteRef,
+    RecordDef,
+    RecordOp,
+    Slot,
+    VALID_BUILTIN_TYPE_TAGS,
+    VarRef,
+    WordCall,
+    WordDef,
+    format_ast,
+)
 from .errors import (
     CallFrame,
     LexError,
@@ -21,17 +50,41 @@ from .errors import (
     StakValueError,
 )
 from .lexer import Lexer, classify_ident, tokenize
+from .parser import Parser, parse, parse_tokens
 from .tokens import ExprChunk, LiteralChunk, Token, TokenType
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "AttrOp",
+    "Bind",
     "CallFrame",
+    "Contract",
+    "DestructList",
+    "DestructMap",
     "ExprChunk",
+    "ImportPy",
+    "ImportStak",
+    "InterpString",
+    "InvokeRef",
     "LexError",
     "Lexer",
+    "ListLit",
+    "Literal",
     "LiteralChunk",
+    "MapLit",
+    "MethodCall",
+    "Node",
+    "Op",
     "ParseError",
+    "Parser",
+    "Program",
+    "QualOp",
+    "Quotation",
+    "QuoteRef",
+    "RecordDef",
+    "RecordOp",
+    "Slot",
     "Span",
     "StackContractError",
     "StackUnderflowError",
@@ -47,7 +100,14 @@ __all__ = [
     "StakValueError",
     "Token",
     "TokenType",
+    "VALID_BUILTIN_TYPE_TAGS",
+    "VarRef",
+    "WordCall",
+    "WordDef",
     "__version__",
     "classify_ident",
+    "format_ast",
+    "parse",
+    "parse_tokens",
     "tokenize",
 ]
