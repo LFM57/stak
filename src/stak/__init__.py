@@ -31,6 +31,14 @@ from .ast_nodes import (
     WordDef,
     format_ast,
 )
+from .codegen import (
+    CodeGenerator,
+    CompiledModule,
+    compile_program,
+    compile_source,
+    exec_compiled,
+    run_source,
+)
 from .errors import (
     CallFrame,
     LexError,
@@ -51,6 +59,20 @@ from .errors import (
 )
 from .lexer import Lexer, classify_ident, tokenize
 from .parser import Parser, parse, parse_tokens
+from .runtime import (
+    CORE_OP_FUNCTIONS,
+    StakContext,
+    StakModuleExports,
+    StakQuotation,
+    is_stak_float,
+    is_stak_int,
+    is_stak_num,
+    stak_eq,
+    stak_repr,
+    stak_str,
+    stak_truthy,
+    stak_type_tag,
+)
 from .tokens import ExprChunk, LiteralChunk, Token, TokenType
 
 __version__ = "0.1.0"
@@ -58,7 +80,10 @@ __version__ = "0.1.0"
 __all__ = [
     "AttrOp",
     "Bind",
+    "CORE_OP_FUNCTIONS",
     "CallFrame",
+    "CodeGenerator",
+    "CompiledModule",
     "Contract",
     "DestructList",
     "DestructMap",
@@ -88,12 +113,15 @@ __all__ = [
     "Span",
     "StackContractError",
     "StackUnderflowError",
+    "StakContext",
     "StakError",
     "StakIOError",
     "StakImportError",
     "StakKeyError",
+    "StakModuleExports",
     "StakMutabilityError",
     "StakNameError",
+    "StakQuotation",
     "StakRuntimeError",
     "StakTypeError",
     "StakUserError",
@@ -106,8 +134,20 @@ __all__ = [
     "WordDef",
     "__version__",
     "classify_ident",
+    "compile_program",
+    "compile_source",
+    "exec_compiled",
     "format_ast",
+    "is_stak_float",
+    "is_stak_int",
+    "is_stak_num",
     "parse",
     "parse_tokens",
+    "run_source",
+    "stak_eq",
+    "stak_repr",
+    "stak_str",
+    "stak_truthy",
+    "stak_type_tag",
     "tokenize",
 ]
