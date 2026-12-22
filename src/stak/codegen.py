@@ -8,6 +8,7 @@ from typing import Any, Sequence
 from .ast_nodes import (
     AttrOp,
     Bind,
+    Contract,
     DestructList,
     DestructMap,
     ImportPy,
@@ -67,6 +68,11 @@ class _WordBinding:
     py_cell: str | None  # None means module-level `_mod_words[name]`
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordBinding:
+    py_cell: str | None  # None means module-level `_mod_records[name]`
+
+
 class _Scope:
     """Compile-time lexical scope frame."""
 
@@ -81,6 +87,7 @@ class _Scope:
         self.locals: dict[str, _LocalBinding] = {}
         self.consts: dict[str, _ConstBinding] = {}
         self.words: dict[str, _WordBinding] = {}
+        self.records: dict[str, _RecordBinding] = {}
 
     def lookup_local(self, name: str) -> _LocalBinding | None:
         cur: _Scope | None = self
@@ -103,6 +110,14 @@ class _Scope:
         while cur is not None:
             if name in cur.words:
                 return cur.words[name]
+            cur = cur.parent
+        return None
+
+    def lookup_record(self, name: str) -> _RecordBinding | None:
+        cur: _Scope | None = self
+        while cur is not None:
+            if name in cur.records:
+                return cur.records[name]
             cur = cur.parent
         return None
 
@@ -140,10 +155,12 @@ class CodeGenerator:
         self._loc_index = {}
 
         top_scope = _Scope(parent=None, is_module_top=True)
-        # Pre-register top-level word definitions for mutual recursion.
+        # Pre-register top-level word and record definitions for forward/mutual references.
         for item in program.items:
             if isinstance(item, WordDef):
                 top_scope.words[item.name] = _WordBinding(py_cell=None)
+            elif isinstance(item, RecordDef):
+                top_scope.records[item.name] = _RecordBinding(py_cell=None)
 
         body_lines: list[str] = []
         self._emit_sequence(program.items, top_scope, body_lines, indent=1)
@@ -216,12 +233,16 @@ class CodeGenerator:
         indent: int,
     ) -> None:
         pad = "    " * indent
-        # Pre-declare local word cells in non-module blocks so local words can self/mutually recurse.
+        # Pre-declare local word and record cells in non-module blocks for mutual/forward refs.
         if not scope.is_module_top:
             for node in nodes:
                 if isinstance(node, WordDef) and node.name not in scope.words:
                     cell_name = self._fresh(f"_wc_{node.name}")
                     scope.words[node.name] = _WordBinding(py_cell=cell_name)
+                    out.append(f"{pad}{cell_name} = [None]")
+                elif isinstance(node, RecordDef) and node.name not in scope.records:
+                    cell_name = self._fresh(f"_rc_{node.name}")
+                    scope.records[node.name] = _RecordBinding(py_cell=cell_name)
                     out.append(f"{pad}{cell_name} = [None]")
 
         for node in nodes:
@@ -258,6 +279,14 @@ class CodeGenerator:
 
         if isinstance(node, WordDef):
             self._emit_word_def(node, scope, out, indent)
+            return
+
+        if isinstance(node, RecordDef):
+            self._emit_record_def(node, scope, out, indent)
+            return
+
+        if isinstance(node, RecordOp):
+            self._emit_record_op(node, scope, out, indent)
             return
 
         if isinstance(node, Bind):
@@ -300,8 +329,8 @@ class CodeGenerator:
             self._emit_op(node, out, indent)
             return
 
-        # Milestone 4 & 5 AST nodes (records, imports, Python method calls, qualified module ops)
-        if isinstance(node, (RecordDef, RecordOp, ImportStak, ImportPy, MethodCall, QualOp)):
+        # Milestone 5 AST nodes (imports, Python method calls, qualified module ops)
+        if isinstance(node, (ImportStak, ImportPy, MethodCall, QualOp)):
             loc_i = self._loc_id(node.span)
             feature = type(node).__name__
             out.append(f"{pad}_rt.not_implemented(_ctx, {feature!r}, _L[{loc_i}])")
@@ -384,6 +413,24 @@ class CodeGenerator:
         self._emit_sequence(node.items, sub_scope, out, indent + 1)
         out.append(f"{pad}_ctx.push(_ctx.eval_map({sub_fn}, _L[{loc_i}]))")
 
+    def _format_contract_expr(self, contract: Contract | None) -> str:
+        if contract is None:
+            return "None"
+
+        def _fmt_slots(slots: tuple[Any, ...]) -> str:
+            if not slots:
+                return "()"
+            items = ", ".join(
+                f"_rt.SlotSpec({s.name!r}, {s.type_tag!r}, {s.variadic!r}, {s.bracketed!r})"
+                for s in slots
+            )
+            return f"({items},)"
+
+        return (
+            f"_rt.ContractSpec(inputs={_fmt_slots(contract.inputs)}, "
+            f"outputs={_fmt_slots(contract.outputs)})"
+        )
+
     def _emit_quotation(
         self,
         node: Quotation,
@@ -400,8 +447,9 @@ class CodeGenerator:
             self._emit_sequence(node.body, q_scope, out, indent + 1)
         else:
             out.append(f"{pad}    pass")
+        contract_expr = self._format_contract_expr(node.contract)
         out.append(
-            f"{pad}_ctx.push(_rt.StakQuotation({q_fn}, name='<quot>', is_word=False, def_loc=_L[{loc_i}]))"
+            f"{pad}_ctx.push(_rt.StakQuotation({q_fn}, name='<quot>', contract={contract_expr}, is_word=False, def_loc=_L[{loc_i}]))"
         )
 
     def _emit_word_def(
@@ -421,8 +469,9 @@ class CodeGenerator:
         else:
             out.append(f"{pad}    pass")
 
+        contract_expr = self._format_contract_expr(node.contract)
         quot_expr = (
-            f"_rt.StakQuotation({w_fn}, name={node.name!r}, is_word=True, def_loc=_L[{loc_i}])"
+            f"_rt.StakQuotation({w_fn}, name={node.name!r}, contract={contract_expr}, is_word=True, def_loc=_L[{loc_i}])"
         )
         if scope.is_module_top:
             scope.words[node.name] = _WordBinding(py_cell=None)
@@ -435,6 +484,47 @@ class CodeGenerator:
                 out.append(f"{pad}{cell_name} = [{quot_expr}]")
             else:
                 out.append(f"{pad}{wb.py_cell}[0] = {quot_expr}")
+
+    def _emit_record_def(
+        self,
+        node: RecordDef,
+        scope: _Scope,
+        out: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        loc_i = self._loc_id(node.span)
+        rec_expr = f"_rt.make_record_type(_ctx, {node.name!r}, {node.fields!r}, _L[{loc_i}])"
+        if scope.is_module_top:
+            scope.records[node.name] = _RecordBinding(py_cell=None)
+            out.append(f"{pad}_mod_records[{node.name!r}] = {rec_expr}")
+        else:
+            rb = scope.records.get(node.name)
+            if rb is None or rb.py_cell is None:
+                cell_name = self._fresh(f"_rc_{node.name}")
+                scope.records[node.name] = _RecordBinding(py_cell=cell_name)
+                out.append(f"{pad}{cell_name} = [{rec_expr}]")
+            else:
+                out.append(f"{pad}{rb.py_cell}[0] = {rec_expr}")
+
+    def _record_lookup_expr(self, name: str, scope: _Scope, loc_i: int) -> str:
+        rb = scope.lookup_record(name)
+        if rb is not None and rb.py_cell is not None:
+            return f"_rt.get_local_record(_ctx, {rb.py_cell}, {name!r}, _L[{loc_i}])"
+        return f"_rt.get_record(_ctx, _mod_records, {name!r}, _L[{loc_i}])"
+
+    def _emit_record_op(
+        self,
+        node: RecordOp,
+        scope: _Scope,
+        out: list[str],
+        indent: int,
+    ) -> None:
+        pad = "    " * indent
+        loc_i = self._loc_id(node.span)
+        rec_expr = self._record_lookup_expr(node.name, scope, loc_i)
+        fn_name = "record_new" if node.mode == "new" else "record_is"
+        out.append(f"{pad}_rt.{fn_name}(_ctx, {rec_expr}, _L[{loc_i}])")
 
     def _emit_bind(
         self,

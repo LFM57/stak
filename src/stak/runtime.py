@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
+import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from .errors import (
@@ -14,6 +19,7 @@ from .errors import (
     StackContractError,
     StackUnderflowError,
     StakError,
+    StakIOError,
     StakKeyError,
     StakMutabilityError,
     StakNameError,
@@ -22,6 +28,8 @@ from .errors import (
     StakUserError,
     StakValueError,
 )
+
+_RECORD_FIELD_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +83,8 @@ def stak_type_tag(v: Any) -> str:
         return "map"
     if isinstance(v, StakQuotation):
         return "quot"
+    if isinstance(v, StakRecord):
+        return f"rec:{v._type.name}"
     return "py"
 
 
@@ -84,7 +94,7 @@ def stak_truthy(v: Any) -> bool:
         return False
     if v is True:
         return True
-    if isinstance(v, StakQuotation):
+    if isinstance(v, (StakQuotation, StakRecord)):
         return True
     return bool(v)
 
@@ -95,6 +105,12 @@ def stak_eq(a: Any, b: Any) -> bool:
         return type(a) is bool and type(b) is bool and a is b
     if a is None or b is None:
         return a is None and b is None
+    if isinstance(a, StakRecord) or isinstance(b, StakRecord):
+        if not (isinstance(a, StakRecord) and isinstance(b, StakRecord)):
+            return False
+        if a._type is not b._type:
+            return False
+        return all(stak_eq(a._values[f], b._values[f]) for f in a._type.fields)
     if isinstance(a, list) and isinstance(b, list):
         if len(a) != len(b):
             return False
@@ -152,6 +168,19 @@ def stak_repr(v: Any, _seen: set[int] | None = None) -> str:
         return str(v)
     if isinstance(v, StakQuotation):
         return f"<quot {v.name}>"
+    if isinstance(v, StakRecord):
+        seen = set() if _seen is None else _seen
+        obj_id = id(v)
+        if obj_id in seen:
+            return f"^{v._type.name}{{...}}"
+        seen.add(obj_id)
+        try:
+            parts = ", ".join(
+                f"{f}={stak_repr(v._values[f], seen)}" for f in v._type.fields
+            )
+            return f"^{v._type.name}{{{parts}}}"
+        finally:
+            seen.discard(obj_id)
     if isinstance(v, list):
         seen = set() if _seen is None else _seen
         obj_id = id(v)
@@ -184,8 +213,236 @@ def stak_str(v: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Quotation & Module Export Objects
+# Stack-Effect Contracts, Records, Quotations & Module Exports
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SlotSpec:
+    """Runtime representation of a single stack-effect contract slot."""
+
+    name: str
+    type_tag: str | None = None
+    variadic: bool = False
+    bracketed: bool = False
+
+    def format(self) -> str:
+        prefix = "*" if self.variadic else ""
+        core = f"[{self.name}]" if self.bracketed else self.name
+        if self.type_tag is not None and not (self.bracketed and self.type_tag == "quot"):
+            return f"{prefix}{core}:{self.type_tag}"
+        return f"{prefix}{core}"
+
+
+@dataclass(frozen=True, slots=True)
+class ContractSpec:
+    """Runtime stack-effect contract checked on quotation/word entry and exit."""
+
+    inputs: tuple[SlotSpec, ...]
+    outputs: tuple[SlotSpec, ...]
+
+    def format(self) -> str:
+        ins = " ".join(s.format() for s in self.inputs)
+        outs = " ".join(s.format() for s in self.outputs)
+        parts = [p for p in (ins, "--", outs) if p]
+        return f"( {' '.join(parts)} )"
+
+
+def _matches_type_tag(val: Any, tag: str | None) -> bool:
+    """Check whether `val` satisfies a contract type tag."""
+    if tag is None or tag == "any":
+        return True
+    if tag == "int":
+        return is_stak_int(val)
+    if tag == "float":
+        return is_stak_float(val)
+    if tag == "num":
+        return is_stak_num(val)
+    if tag == "str":
+        return type(val) is str
+    if tag == "bool":
+        return type(val) is bool
+    if tag == "null":
+        return val is None
+    if tag == "list":
+        return isinstance(val, list)
+    if tag == "map":
+        return isinstance(val, dict)
+    if tag == "quot":
+        return isinstance(val, StakQuotation)
+    # PascalCase record type name (e.g., "Vec")
+    return isinstance(val, StakRecord) and val._type.name == tag
+
+
+def _check_contract_entry(
+    ctx: StakContext,
+    quot: StakQuotation,
+    contract: ContractSpec,
+    call_loc: Span,
+) -> int:
+    """Validate stack depth and input slot types before executing `quot`."""
+    inputs = contract.inputs
+    has_var = any(s.variadic for s in inputs)
+    depth = len(ctx.stack)
+
+    if not has_var:
+        required = len(inputs)
+        if depth < required:
+            raise ctx.make_error(
+                StackContractError,
+                f"Contract entry violation for '{quot.name}' {contract.format()}: "
+                f"expected at least {required} item(s) on stack, got {depth}.",
+                call_loc,
+            )
+        base = depth - required
+        for idx, slot in enumerate(inputs):
+            val = ctx.stack[base + idx]
+            if not _matches_type_tag(val, slot.type_tag):
+                raise ctx.make_error(
+                    StackContractError,
+                    f"Contract entry type violation for '{quot.name}' {contract.format()}: "
+                    f"input slot '{slot.name}' expected <{slot.type_tag}>, got <{stak_type_tag(val)}>.",
+                    call_loc,
+                )
+        return depth
+
+    min_required = sum(1 for s in inputs if not s.variadic)
+    if depth < min_required:
+        raise ctx.make_error(
+            StackContractError,
+            f"Contract entry violation for '{quot.name}' {contract.format()}: "
+            f"expected at least {min_required} item(s) on stack, got {depth}.",
+            call_loc,
+        )
+    last_var_idx = max(i for i, s in enumerate(inputs) if s.variadic)
+    trailing = inputs[last_var_idx + 1 :]
+    base = depth - len(trailing)
+    for idx, slot in enumerate(trailing):
+        val = ctx.stack[base + idx]
+        if not _matches_type_tag(val, slot.type_tag):
+            raise ctx.make_error(
+                StackContractError,
+                f"Contract entry type violation for '{quot.name}' {contract.format()}: "
+                f"input slot '{slot.name}' expected <{slot.type_tag}>, got <{stak_type_tag(val)}>.",
+                call_loc,
+            )
+    return depth
+
+
+def _check_contract_exit(
+    ctx: StakContext,
+    quot: StakQuotation,
+    contract: ContractSpec,
+    depth_before: int,
+    call_loc: Span,
+) -> None:
+    """Validate stack depth delta and output slot types after executing `quot`."""
+    inputs = contract.inputs
+    outputs = contract.outputs
+    has_in_var = any(s.variadic for s in inputs)
+    has_out_var = any(s.variadic for s in outputs)
+    depth_after = len(ctx.stack)
+    err_loc = quot.def_loc if quot.def_loc is not None else call_loc
+
+    if not has_in_var and not has_out_var:
+        expected_depth = depth_before - len(inputs) + len(outputs)
+        if depth_after != expected_depth:
+            expected_delta = len(outputs) - len(inputs)
+            actual_delta = depth_after - depth_before
+            raise ctx.make_error(
+                StackContractError,
+                f"Contract exit violation for '{quot.name}' {contract.format()}: "
+                f"expected stack depth {expected_depth} (delta {expected_delta:+d}), "
+                f"got depth {depth_after} (delta {actual_delta:+d}).",
+                err_loc,
+            )
+    else:
+        min_out = sum(1 for s in outputs if not s.variadic)
+        if depth_after < min_out:
+            raise ctx.make_error(
+                StackContractError,
+                f"Contract exit violation for '{quot.name}' {contract.format()}: "
+                f"expected at least {min_out} output item(s) on stack, got {depth_after}.",
+                err_loc,
+            )
+
+    if not has_out_var:
+        base = depth_after - len(outputs)
+        for idx, slot in enumerate(outputs):
+            val = ctx.stack[base + idx]
+            if not _matches_type_tag(val, slot.type_tag):
+                raise ctx.make_error(
+                    StackContractError,
+                    f"Contract exit type violation for '{quot.name}' {contract.format()}: "
+                    f"output slot '{slot.name}' expected <{slot.type_tag}>, got <{stak_type_tag(val)}>.",
+                    err_loc,
+                )
+    else:
+        last_var_idx = max(i for i, s in enumerate(outputs) if s.variadic)
+        trailing = outputs[last_var_idx + 1 :]
+        base = depth_after - len(trailing)
+        for idx, slot in enumerate(trailing):
+            val = ctx.stack[base + idx]
+            if not _matches_type_tag(val, slot.type_tag):
+                raise ctx.make_error(
+                    StackContractError,
+                    f"Contract exit type violation for '{quot.name}' {contract.format()}: "
+                    f"output slot '{slot.name}' expected <{slot.type_tag}>, got <{stak_type_tag(val)}>.",
+                    err_loc,
+                )
+
+
+class StakRecordType:
+    """Descriptor for a named Stak record type (`{ "x" "y" } ^= Vec`)."""
+
+    __slots__ = ("name", "fields", "_field_set")
+
+    def __init__(self, name: str, fields: tuple[str, ...]) -> None:
+        seen: set[str] = set()
+        for f in fields:
+            if not isinstance(f, str) or not _RECORD_FIELD_RE.match(f):
+                raise StakValueError(f"Invalid record field name {f!r} in '{name}'.")
+            if f in seen:
+                raise StakValueError(f"Duplicate record field name {f!r} in '{name}'.")
+            seen.add(f)
+        self.name = name
+        self.fields = tuple(fields)
+        self._field_set = frozenset(self.fields)
+
+    def has_field(self, field_name: str) -> bool:
+        return field_name in self._field_set
+
+    def __repr__(self) -> str:
+        return f"<record-type {self.name}({', '.join(self.fields)})>"
+
+
+class StakRecord:
+    """Runtime instance of a named Stak record (`^Vec`)."""
+
+    __slots__ = ("_type", "_values")
+
+    def __init__(self, rec_type: StakRecordType, values: dict[str, Any]) -> None:
+        self._type = rec_type
+        self._values = values
+
+    def copy_with(self, field_name: str, val: Any) -> StakRecord:
+        copied = dict(self._values)
+        copied[field_name] = val
+        return StakRecord(self._type, copied)
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._values)
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, StakRecord):
+            return False
+        return stak_eq(self, other)
+
+    def __repr__(self) -> str:
+        return stak_repr(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +451,7 @@ class StakModuleExports:
 
     words: dict[str, StakQuotation] = field(default_factory=dict)
     consts: dict[str, Any] = field(default_factory=dict)
-    records: dict[str, Any] = field(default_factory=dict)
+    records: dict[str, StakRecordType] = field(default_factory=dict)
 
 
 class StakQuotation:
@@ -207,7 +464,7 @@ class StakQuotation:
         fn: Callable[[StakContext], None],
         *,
         name: str = "<quot>",
-        contract: Any = None,
+        contract: ContractSpec | None = None,
         is_word: bool = False,
         def_loc: Span | None = None,
     ) -> None:
@@ -225,6 +482,11 @@ class StakQuotation:
 
     def invoke(self, ctx: StakContext, call_loc: Span, *, bind_self: bool = True) -> None:
         """Execute this quotation or named word against `ctx`."""
+        contract = self.contract if ctx.check_contracts else None
+        depth_before = 0
+        if contract is not None:
+            depth_before = _check_contract_entry(ctx, self, contract, call_loc)
+
         ctx.call_stack.append(
             CallFrame(
                 name=self.name,
@@ -236,15 +498,28 @@ class StakQuotation:
         should_bind_self = bind_self or self.is_word
         if should_bind_self:
             ctx.self_stack.append(self)
+        if self.is_word:
+            ctx.word_depth += 1
+        returned_normally = False
         try:
             self.fn(ctx)
+            returned_normally = True
         except _StakReturn:
             if not self.is_word:
                 raise
+            returned_normally = True
         finally:
+            if self.is_word:
+                ctx.word_depth -= 1
             if should_bind_self:
                 ctx.self_stack.pop()
-            ctx.call_stack.pop()
+            if returned_normally and contract is not None:
+                try:
+                    _check_contract_exit(ctx, self, contract, depth_before, call_loc)
+                finally:
+                    ctx.call_stack.pop()
+            else:
+                ctx.call_stack.pop()
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +544,7 @@ class StakContext:
         self.call_stack: list[CallFrame] = []
         self.self_stack: list[StakQuotation] = []
         self.implicit_stack: list[dict[str, Any]] = []
+        self.word_depth: int = 0
         self.check_contracts: bool = check_contracts
         self.args: list[str] = list(args) if args is not None else []
         self.stdout: TextIO = sys.stdout if stdout is None else stdout
@@ -279,6 +555,19 @@ class StakContext:
     def register_source(self, file: str, source: str | None) -> None:
         if source is not None:
             self.sources[file] = source
+
+    def _get_source(self, file: str) -> str | None:
+        if file in self.sources:
+            return self.sources[file]
+        if file and not file.startswith("<"):
+            try:
+                if os.path.isfile(file):
+                    text = Path(file).read_text(encoding="utf-8")
+                    self.sources[file] = text
+                    return text
+            except OSError:
+                pass
+        return None
 
     def snapshot_stack(self) -> list[tuple[str, str]]:
         return [(stak_type_tag(v), stak_repr(v)) for v in self.stack]
@@ -297,7 +586,7 @@ class StakContext:
             line=loc.line,
             col=loc.col,
             hint=hint,
-            source=self.sources.get(loc.file),
+            source=self._get_source(loc.file),
             stack_snapshot=self.snapshot_stack(),
             call_trace=list(self.call_stack),
         )
@@ -506,6 +795,61 @@ def get_const(
     return mod_consts[name]
 
 
+def make_record_type(
+    ctx: StakContext,
+    name: str,
+    fields: tuple[str, ...],
+    loc: Span,
+) -> StakRecordType:
+    try:
+        return StakRecordType(name, fields)
+    except StakValueError as exc:
+        raise ctx.make_error(StakValueError, exc.msg, loc) from None
+
+
+def get_record(
+    ctx: StakContext,
+    mod_records: dict[str, StakRecordType],
+    name: str,
+    loc: Span,
+) -> StakRecordType:
+    rec_type = mod_records.get(name)
+    if rec_type is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Undefined record type '{name}'.",
+            loc,
+            hint=f"Declare '{name}' with '{{ \"field1\" ... }} ^= {name}' before using '^{name}' or '?{name}'.",
+        )
+    return rec_type
+
+
+def get_local_record(
+    ctx: StakContext,
+    cell: list[StakRecordType | None],
+    name: str,
+    loc: Span,
+) -> StakRecordType:
+    rec_type = cell[0]
+    if rec_type is None:
+        raise ctx.make_error(
+            StakNameError,
+            f"Record type '{name}' was referenced before its definition executed.",
+            loc,
+        )
+    return rec_type
+
+
+def record_new(ctx: StakContext, rec_type: StakRecordType, loc: Span) -> None:
+    vals = ctx.pop_n(len(rec_type.fields), loc, f"^{rec_type.name}")
+    ctx.push(StakRecord(rec_type, dict(zip(rec_type.fields, vals))))
+
+
+def record_is(ctx: StakContext, rec_type: StakRecordType, loc: Span) -> None:
+    val = ctx.pop(loc, f"?{rec_type.name}")
+    ctx.push(isinstance(val, StakRecord) and val._type is rec_type)
+
+
 def invoke_value(ctx: StakContext, val: Any, loc: Span, label: str = "@") -> None:
     if not isinstance(val, StakQuotation):
         raise ctx.make_error(
@@ -548,24 +892,35 @@ def destruct_list(
 
 
 def destruct_map(ctx: StakContext, keys: tuple[str, ...], loc: Span) -> tuple[Any, ...]:
-    """Pop a map from TOS and extract the requested keys in order."""
+    """Pop a map or record from TOS and extract the requested keys/fields in order."""
     val = ctx.pop(loc, ":%{ ... }")
-    if not isinstance(val, dict):
-        raise ctx.make_error(
-            StakTypeError,
-            f"Map destructuring ':%{{ ... }}' expected a <map>, got <{stak_type_tag(val)}>.",
-            loc,
-        )
-    out: list[Any] = []
-    for k in keys:
-        if k not in val:
-            raise ctx.make_error(
-                StakKeyError,
-                f"Key {k!r} not found during map destructuring.",
-                loc,
-            )
-        out.append(val[k])
-    return tuple(out)
+    if isinstance(val, dict):
+        out: list[Any] = []
+        for k in keys:
+            if k not in val:
+                raise ctx.make_error(
+                    StakKeyError,
+                    f"Key {k!r} not found during map destructuring.",
+                    loc,
+                )
+            out.append(val[k])
+        return tuple(out)
+    if isinstance(val, StakRecord):
+        out = []
+        for k in keys:
+            if not val._type.has_field(k):
+                raise ctx.make_error(
+                    StakKeyError,
+                    f"Record '{val._type.name}' has no field {k!r} during destructuring.",
+                    loc,
+                )
+            out.append(val._values[k])
+        return tuple(out)
+    raise ctx.make_error(
+        StakTypeError,
+        f"Map destructuring ':%{{ ... }}' expected a <map> or <rec:...>, got <{stak_type_tag(val)}>.",
+        loc,
+    )
 
 
 def attr_get(ctx: StakContext, name: str, loc: Span) -> None:
@@ -578,6 +933,15 @@ def attr_get(ctx: StakContext, name: str, loc: Span) -> None:
                 loc,
             )
         ctx.push(obj[name])
+        return
+    if isinstance(obj, StakRecord):
+        if not obj._type.has_field(name):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Record '{obj._type.name}' has no field {name!r} for '.{name}'.",
+                loc,
+            )
+        ctx.push(obj._values[name])
         return
     raise ctx.make_error(
         StakTypeError,
@@ -593,6 +957,15 @@ def attr_set(ctx: StakContext, name: str, loc: Span) -> None:
         copied[name] = val
         ctx.push(copied)
         return
+    if isinstance(obj, StakRecord):
+        if not obj._type.has_field(name):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Record '{obj._type.name}' has no field {name!r} for '.={name}'.",
+                loc,
+            )
+        ctx.push(obj.copy_with(name, val))
+        return
     raise ctx.make_error(
         StakTypeError,
         f"Cannot apply '.={name}' to <{stak_type_tag(obj)}>.",
@@ -604,6 +977,15 @@ def attr_mut(ctx: StakContext, name: str, loc: Span) -> None:
     obj, val = ctx.pop_n(2, loc, f".!{name}")
     if isinstance(obj, dict):
         obj[name] = val
+        return
+    if isinstance(obj, StakRecord):
+        if not obj._type.has_field(name):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Record '{obj._type.name}' has no field {name!r} for '.!{name}'.",
+                loc,
+            )
+        obj._values[name] = val
         return
     raise ctx.make_error(
         StakTypeError,
@@ -1187,12 +1569,52 @@ def op_bi(ctx: StakContext, loc: Span) -> None:
     q2.invoke(ctx, loc, bind_self=False)
 
 
+def op_try_catch(ctx: StakContext, loc: Span) -> None:
+    risky_val, handler_val = ctx.pop_n(2, loc, "!?")
+    risky_q = _require_quot(ctx, risky_val, "!?", loc)
+    handler_q = _require_quot(ctx, handler_val, "!?", loc)
+    saved_depth = len(ctx.stack)
+    err_map: dict[str, Any] | None = None
+    try:
+        risky_q.invoke(ctx, loc, bind_self=False)
+    except _StakReturn:
+        raise
+    except StakError as exc:
+        if len(ctx.stack) > saved_depth:
+            del ctx.stack[saved_depth:]
+        err_map = exc.to_err_map()
+    except Exception as exc:
+        if len(ctx.stack) > saved_depth:
+            del ctx.stack[saved_depth:]
+        err_map = {
+            "kind": type(exc).__name__,
+            "msg": str(exc),
+            "file": loc.file,
+            "line": loc.line,
+            "col": loc.col,
+        }
+
+    if err_map is not None:
+        ctx.implicit_stack.append({"_err": err_map})
+        try:
+            handler_q.invoke(ctx, loc, bind_self=False)
+        finally:
+            ctx.implicit_stack.pop()
+
+
 def op_throw(ctx: StakContext, loc: Span) -> None:
     msg = ctx.pop(loc, "!!")
     raise ctx.make_error(StakUserError, stak_str(msg), loc)
 
 
 def op_return(ctx: StakContext, loc: Span) -> None:
+    if ctx.word_depth <= 0:
+        raise ctx.make_error(
+            StakRuntimeError,
+            "Early return '^!' cannot be executed outside a named word.",
+            loc,
+            hint="Use '^!' only inside a word defined with '[ ... ] =: WordName'.",
+        )
     raise _StakReturn(loc)
 
 
@@ -1205,6 +1627,9 @@ def op_len(ctx: StakContext, loc: Span) -> None:
     seq = ctx.pop(loc, "#")
     if isinstance(seq, (str, list, dict)):
         ctx.push(len(seq))
+        return
+    if isinstance(seq, StakRecord):
+        ctx.push(len(seq._type.fields))
         return
     raise ctx.make_error(
         StakTypeError,
@@ -1404,9 +1829,12 @@ def op_map_keys(ctx: StakContext, loc: Span) -> None:
     if isinstance(m, dict):
         ctx.push(list(m.keys()))
         return
+    if isinstance(m, StakRecord):
+        ctx.push(list(m._type.fields))
+        return
     raise ctx.make_error(
         StakTypeError,
-        f"Keys '%-' expected a <map>, got <{stak_type_tag(m)}>.",
+        f"Keys '%-' expected a <map> or <rec:...>, got <{stak_type_tag(m)}>.",
         loc,
     )
 
@@ -1416,9 +1844,12 @@ def op_map_vals(ctx: StakContext, loc: Span) -> None:
     if isinstance(m, dict):
         ctx.push(list(m.values()))
         return
+    if isinstance(m, StakRecord):
+        ctx.push([m._values[f] for f in m._type.fields])
+        return
     raise ctx.make_error(
         StakTypeError,
-        f"Values '%+' expected a <map>, got <{stak_type_tag(m)}>.",
+        f"Values '%+' expected a <map> or <rec:...>, got <{stak_type_tag(m)}>.",
         loc,
     )
 
@@ -1428,9 +1859,12 @@ def op_map_entries(ctx: StakContext, loc: Span) -> None:
     if isinstance(m, dict):
         ctx.push([[k, v] for k, v in m.items()])
         return
+    if isinstance(m, StakRecord):
+        ctx.push([[f, m._values[f]] for f in m._type.fields])
+        return
     raise ctx.make_error(
         StakTypeError,
-        f"Entries '%:' expected a <map>, got <{stak_type_tag(m)}>.",
+        f"Entries '%:' expected a <map> or <rec:...>, got <{stak_type_tag(m)}>.",
         loc,
     )
 
@@ -1494,6 +1928,115 @@ def op_replace(ctx: StakContext, loc: Span) -> None:
             loc,
         )
     ctx.push(s.replace(old, new))
+
+
+# ---------------------------------------------------------------------------
+# 5.2 Explicit Mutating Operators (`!` Prefix)
+# ---------------------------------------------------------------------------
+
+
+def op_mut_append(ctx: StakContext, loc: Span) -> None:
+    lst, val = ctx.pop_n(2, loc, "!<+")
+    if not isinstance(lst, list):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Mutating append '!<+' expected a <list>, got <{stak_type_tag(lst)}>.",
+            loc,
+        )
+    lst.append(val)
+
+
+def op_mut_pop(ctx: StakContext, loc: Span) -> None:
+    lst = ctx.pop(loc, "!<-")
+    if not isinstance(lst, list):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Mutating pop '!<-' expected a <list>, got <{stak_type_tag(lst)}>.",
+            loc,
+        )
+    if len(lst) == 0:
+        raise ctx.make_error(
+            StakValueError,
+            "Cannot pop from an empty list with '!<-'.",
+            loc,
+        )
+    ctx.push(lst.pop())
+
+
+def op_mut_set(ctx: StakContext, loc: Span) -> None:
+    seq, key, val = ctx.pop_n(3, loc, "!:=")
+    if isinstance(seq, list):
+        if not is_stak_int(key):
+            raise ctx.make_error(
+                StakTypeError,
+                f"Mutating set '!:=' on <list> requires an <int> index, got <{stak_type_tag(key)}>.",
+                loc,
+            )
+        if key < -len(seq) or key >= len(seq):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Index {key} out of range for <list> of length {len(seq)}.",
+                loc,
+            )
+        seq[key] = val
+        return
+    if isinstance(seq, dict):
+        try:
+            hash(key)
+        except TypeError:
+            raise ctx.make_error(
+                StakTypeError,
+                f"Map key of type <{stak_type_tag(key)}> is not hashable.",
+                loc,
+            ) from None
+        seq[key] = val
+        return
+    raise ctx.make_error(
+        StakTypeError,
+        f"Cannot apply '!:=' to <{stak_type_tag(seq)}>; expected a <list> or <map>.",
+        loc,
+    )
+
+
+def op_mut_del(ctx: StakContext, loc: Span) -> None:
+    seq, key = ctx.pop_n(2, loc, "!-")
+    if isinstance(seq, list):
+        if not is_stak_int(key):
+            raise ctx.make_error(
+                StakTypeError,
+                f"Mutating delete '!-' on <list> requires an <int> index, got <{stak_type_tag(key)}>.",
+                loc,
+            )
+        if key < -len(seq) or key >= len(seq):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Index {key} out of range for <list> of length {len(seq)}.",
+                loc,
+            )
+        del seq[key]
+        return
+    if isinstance(seq, dict):
+        try:
+            hash(key)
+        except TypeError:
+            raise ctx.make_error(
+                StakTypeError,
+                f"Map key of type <{stak_type_tag(key)}> is not hashable.",
+                loc,
+            ) from None
+        if not _dict_has_strict(seq, key):
+            raise ctx.make_error(
+                StakKeyError,
+                f"Key {stak_repr(key)} not found in map for '!-'.",
+                loc,
+            )
+        del seq[key]
+        return
+    raise ctx.make_error(
+        StakTypeError,
+        f"Cannot apply '!-' to <{stak_type_tag(seq)}>; expected a <list> or <map>.",
+        loc,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1593,6 +2136,9 @@ def op_to_map(ctx: StakContext, loc: Span) -> None:
     if isinstance(v, dict):
         ctx.push(dict(v))
         return
+    if isinstance(v, StakRecord):
+        ctx.push(v.to_dict())
+        return
     if isinstance(v, list):
         out: dict[Any, Any] = {}
         for idx, pair in enumerate(v):
@@ -1672,6 +2218,299 @@ def op_prompt(ctx: StakContext, loc: Span) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 7.2 Filesystem Standard Library (`$` Domain)
+# ---------------------------------------------------------------------------
+
+
+def _require_str(ctx: StakContext, val: Any, op_name: str, role: str, loc: Span) -> str:
+    if type(val) is not str:
+        raise ctx.make_error(
+            StakTypeError,
+            f"Operator '{op_name}' expected a <str> {role}, got <{stak_type_tag(val)}>.",
+            loc,
+        )
+    return val
+
+
+def op_fs_read(ctx: StakContext, loc: Span) -> None:
+    path = _require_str(ctx, ctx.pop(loc, "$<"), "$<", "path", loc)
+    try:
+        ctx.push(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to read file {path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_write(ctx: StakContext, loc: Span) -> None:
+    content_val, path_val = ctx.pop_n(2, loc, "$>")
+    content = _require_str(ctx, content_val, "$>", "content", loc)
+    path = _require_str(ctx, path_val, "$>", "path", loc)
+    try:
+        Path(path).write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to write file {path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_append(ctx: StakContext, loc: Span) -> None:
+    content_val, path_val = ctx.pop_n(2, loc, "$>>")
+    content = _require_str(ctx, content_val, "$>>", "content", loc)
+    path = _require_str(ctx, path_val, "$>>", "path", loc)
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(content)
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to append to file {path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_exists(ctx: StakContext, loc: Span) -> None:
+    path = _require_str(ctx, ctx.pop(loc, "$?"), "$?", "path", loc)
+    ctx.push(os.path.exists(path))
+
+
+def op_fs_list(ctx: StakContext, loc: Span) -> None:
+    dir_path = _require_str(ctx, ctx.pop(loc, "$*"), "$*", "directory path", loc)
+    try:
+        ctx.push(sorted(os.listdir(dir_path)))
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to list directory {dir_path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_mkdir(ctx: StakContext, loc: Span) -> None:
+    dir_path = _require_str(ctx, ctx.pop(loc, "$+"), "$+", "directory path", loc)
+    try:
+        os.makedirs(dir_path, exist_ok=True)
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to create directory {dir_path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_delete(ctx: StakContext, loc: Span) -> None:
+    path = _require_str(ctx, ctx.pop(loc, "$-"), "$-", "file path", loc)
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to delete file {path!r}: {exc}",
+            loc,
+        ) from None
+
+
+def op_fs_join(ctx: StakContext, loc: Span) -> None:
+    base_val, part_val = ctx.pop_n(2, loc, "$/")
+    base = _require_str(ctx, base_val, "$/", "base path", loc)
+    part = _require_str(ctx, part_val, "$/", "path segment", loc)
+    ctx.push(os.path.join(base, part))
+
+
+# ---------------------------------------------------------------------------
+# 7.3 JSON Standard Library (`%` Domain)
+# ---------------------------------------------------------------------------
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, StakRecord):
+        return obj.to_dict()
+    raise TypeError(f"Object of type <{stak_type_tag(obj)}> is not JSON serializable")
+
+
+def op_json_parse(ctx: StakContext, loc: Span) -> None:
+    raw = _require_str(ctx, ctx.pop(loc, "%<"), "%<", "JSON string", loc)
+    try:
+        ctx.push(json.loads(raw))
+    except json.JSONDecodeError as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Invalid JSON in '%<': {exc.msg} (line {exc.lineno}, col {exc.colno}).",
+            loc,
+        ) from None
+
+
+def op_json_dump(ctx: StakContext, loc: Span) -> None:
+    val = ctx.pop(loc, "%>")
+    try:
+        ctx.push(json.dumps(val, default=_json_default, separators=(",", ":"), ensure_ascii=False))
+    except TypeError as exc:
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot serialize value to JSON with '%>': {exc}.",
+            loc,
+        ) from None
+    except ValueError as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Cannot serialize value to JSON with '%>': {exc}.",
+            loc,
+        ) from None
+
+
+def op_json_pretty(ctx: StakContext, loc: Span) -> None:
+    val = ctx.pop(loc, "%>>")
+    try:
+        ctx.push(json.dumps(val, default=_json_default, indent=2, ensure_ascii=False))
+    except TypeError as exc:
+        raise ctx.make_error(
+            StakTypeError,
+            f"Cannot serialize value to JSON with '%>>': {exc}.",
+            loc,
+        ) from None
+    except ValueError as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Cannot serialize value to JSON with '%>>': {exc}.",
+            loc,
+        ) from None
+
+
+# ---------------------------------------------------------------------------
+# 7.4 Regular Expression Standard Library (`/` Domain)
+# ---------------------------------------------------------------------------
+
+
+def op_re_match(ctx: StakContext, loc: Span) -> None:
+    s_val, pat_val = ctx.pop_n(2, loc, "/?")
+    s = _require_str(ctx, s_val, "/?", "text", loc)
+    pat = _require_str(ctx, pat_val, "/?", "pattern", loc)
+    try:
+        ctx.push(re.search(pat, s) is not None)
+    except re.error as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Invalid regular expression {pat!r} in '/?': {exc}.",
+            loc,
+        ) from None
+
+
+def op_re_findall(ctx: StakContext, loc: Span) -> None:
+    s_val, pat_val = ctx.pop_n(2, loc, "/$")
+    s = _require_str(ctx, s_val, "/$", "text", loc)
+    pat = _require_str(ctx, pat_val, "/$", "pattern", loc)
+    try:
+        matches = re.findall(pat, s)
+    except re.error as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Invalid regular expression {pat!r} in '/$': {exc}.",
+            loc,
+        ) from None
+    ctx.push([list(m) if isinstance(m, tuple) else m for m in matches])
+
+
+def op_re_sub(ctx: StakContext, loc: Span) -> None:
+    s_val, pat_val, repl_val = ctx.pop_n(3, loc, "/~")
+    s = _require_str(ctx, s_val, "/~", "text", loc)
+    pat = _require_str(ctx, pat_val, "/~", "pattern", loc)
+    repl = _require_str(ctx, repl_val, "/~", "replacement", loc)
+    try:
+        ctx.push(re.sub(pat, repl, s))
+    except re.error as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Invalid regular expression {pat!r} in '/~': {exc}.",
+            loc,
+        ) from None
+
+
+def op_re_split(ctx: StakContext, loc: Span) -> None:
+    s_val, pat_val = ctx.pop_n(2, loc, "/|")
+    s = _require_str(ctx, s_val, "/|", "text", loc)
+    pat = _require_str(ctx, pat_val, "/|", "pattern", loc)
+    try:
+        ctx.push(re.split(pat, s))
+    except re.error as exc:
+        raise ctx.make_error(
+            StakValueError,
+            f"Invalid regular expression {pat!r} in '/|': {exc}.",
+            loc,
+        ) from None
+
+
+# ---------------------------------------------------------------------------
+# 7.5 Shell & Process Standard Library (`!` Domain)
+# ---------------------------------------------------------------------------
+
+
+def op_sh_run(ctx: StakContext, loc: Span) -> None:
+    cmd = _require_str(ctx, ctx.pop(loc, "!$"), "!$", "command", loc)
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to execute shell command {cmd!r}: {exc}",
+            loc,
+        ) from None
+    if proc.returncode != 0:
+        err_detail = proc.stderr.strip()
+        suffix = f": {err_detail}" if err_detail else ""
+        raise ctx.make_error(
+            StakIOError,
+            f"Shell command {cmd!r} exited with status {proc.returncode}{suffix}",
+            loc,
+        )
+    ctx.push(proc.stdout.rstrip("\r\n"))
+
+
+def op_sh_capture(ctx: StakContext, loc: Span) -> None:
+    cmd = _require_str(ctx, ctx.pop(loc, "!$?"), "!$?", "command", loc)
+    try:
+        proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    except OSError as exc:
+        raise ctx.make_error(
+            StakIOError,
+            f"Failed to execute shell command {cmd!r}: {exc}",
+            loc,
+        ) from None
+    ctx.push({"code": proc.returncode, "out": proc.stdout, "err": proc.stderr})
+
+
+def op_exit(ctx: StakContext, loc: Span) -> None:
+    code = ctx.pop(loc, "!#")
+    if not is_stak_int(code):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Exit '!#' expected an <int> status code, got <{stak_type_tag(code)}>.",
+            loc,
+        )
+    sys.exit(code)
+
+
+def op_sleep(ctx: StakContext, loc: Span) -> None:
+    secs = ctx.pop(loc, "!~")
+    if not is_stak_num(secs):
+        raise ctx.make_error(
+            StakTypeError,
+            f"Sleep '!~' expected a numeric duration, got <{stak_type_tag(secs)}>.",
+            loc,
+        )
+    if secs < 0:
+        raise ctx.make_error(
+            StakValueError,
+            f"Sleep '!~' duration must be non-negative, got {secs}.",
+            loc,
+        )
+    time.sleep(secs)
+
+
+# ---------------------------------------------------------------------------
 # Operator Dispatch Registry (symbol -> runtime helper name)
 # ---------------------------------------------------------------------------
 
@@ -1722,6 +2561,7 @@ CORE_OP_FUNCTIONS: dict[str, str] = {
     "|>": "op_dip",
     "<|": "op_keep",
     "|:": "op_bi",
+    "!?": "op_try_catch",
     "!!": "op_throw",
     "^!": "op_return",
     # Non-mutating collections, strings & ranges
@@ -1742,6 +2582,11 @@ CORE_OP_FUNCTIONS: dict[str, str] = {
     "~^": "op_upper",
     "~_": "op_lower",
     "~/": "op_replace",
+    # Explicit mutating operators
+    "!<+": "op_mut_append",
+    "!<-": "op_mut_pop",
+    "!:=": "op_mut_set",
+    "!-": "op_mut_del",
     # Type conversions & inspection
     ">i": "op_to_int",
     ">f": "op_to_float",
@@ -1756,6 +2601,29 @@ CORE_OP_FUNCTIONS: dict[str, str] = {
     "<!": "op_eprintln",
     "?>": "op_readln",
     "?>p": "op_prompt",
+    # Filesystem ($ domain)
+    "$<": "op_fs_read",
+    "$>": "op_fs_write",
+    "$>>": "op_fs_append",
+    "$?": "op_fs_exists",
+    "$*": "op_fs_list",
+    "$+": "op_fs_mkdir",
+    "$-": "op_fs_delete",
+    "$/": "op_fs_join",
+    # JSON (% domain)
+    "%<": "op_json_parse",
+    "%>": "op_json_dump",
+    "%>>": "op_json_pretty",
+    # Regex (/ domain)
+    "/?": "op_re_match",
+    "/$": "op_re_findall",
+    "/~": "op_re_sub",
+    "/|": "op_re_split",
+    # Shell & process (! domain)
+    "!$": "op_sh_run",
+    "!$?": "op_sh_capture",
+    "!#": "op_exit",
+    "!~": "op_sleep",
 }
 
 
@@ -1781,9 +2649,13 @@ def run_module_fn(
 
 __all__ = [
     "CORE_OP_FUNCTIONS",
+    "ContractSpec",
+    "SlotSpec",
     "StakContext",
     "StakModuleExports",
     "StakQuotation",
+    "StakRecord",
+    "StakRecordType",
     "_StakReturn",
     "attr_get",
     "attr_mut",
@@ -1791,15 +2663,20 @@ __all__ = [
     "destruct_list",
     "destruct_map",
     "get_const",
+    "get_local_record",
     "get_local_word",
+    "get_record",
     "get_word",
     "invoke_value",
     "is_stak_float",
     "is_stak_int",
     "is_stak_num",
+    "make_record_type",
     "not_implemented",
     "raise_mutability_error",
     "raise_name_error",
+    "record_is",
+    "record_new",
     "run_module_fn",
     "stak_eq",
     "stak_repr",
