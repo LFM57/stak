@@ -182,7 +182,7 @@ path $< %< :entries
 %{ } :counts
 entries [
   .level :lvl
-  counts lvl counts lvl ~= [ counts lvl $ ] [ 0 ] ?: 1 + !:=
+  counts lvl lvl counts ~= [ counts lvl $ ] [ 0 ] ?: 1 + !:=
 ] !:
 
 "Counts: {counts %>>}" <<
