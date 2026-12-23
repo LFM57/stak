@@ -1,4 +1,4 @@
-"""Command-line interface for Stak v1.0 (`stak run`, `build`, `check`, `repl`, `fmt-ast`)."""
+"""Command-line interface for Stak v1.0 (`stak run`, `build`, `check`, `repl`, `fmt-ast`, `lsp`)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from . import __version__
 from .ast_nodes import format_ast
 from .codegen import check_source, compile_source, exec_compiled
 from .errors import StakError
+from .lsp import run_lsp_server
 from .parser import parse
 from .repl import run_repl
 from .runtime import StakContext
@@ -209,6 +210,10 @@ def _cmd_repl(
     )
 
 
+def _cmd_lsp() -> int:
+    return run_lsp_server()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level `stak` argument parser."""
     parser = argparse.ArgumentParser(
@@ -305,6 +310,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also print raw Python tracebacks on unhandled FFI exceptions.",
     )
 
+    # stak lsp
+    sub.add_parser(
+        "lsp",
+        help="Start the Stak Language Server Protocol (LSP) server over stdio.",
+    )
+
     return parser
 
 
@@ -341,6 +352,8 @@ def main(
             return _cmd_fmt_ast(parsed, stdin=in_stream, stdout=out_stream, stderr=err_stream)
         if parsed.command == "repl":
             return _cmd_repl(parsed, stdin=in_stream, stdout=out_stream, stderr=err_stream)
+        if parsed.command == "lsp":
+            return _cmd_lsp()
     except KeyboardInterrupt:
         err_stream.write("\nInterrupted.\n")
         return 130
