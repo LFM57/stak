@@ -1,0 +1,139 @@
+{
+  "name": "stak-lang",
+  "displayName": "Stak Language Support",
+  "description": "Syntax highlighting, snippets, run/check/build/REPL commands, and LSP intelligence (diagnostics, hover, mnemonic & symbol autocomplete, go-to-definition, outline) for the Stak (.sk) programming language.",
+  "version": "0.1.0",
+  "publisher": "stak-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "keywords": [
+    "stak",
+    "sk",
+    "stack-based",
+    "postfix",
+    "concatenative",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:stak",
+    "onCommand:stak.openRepl"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "stak",
+        "aliases": ["Stak", "stak"],
+        "extensions": [".sk"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "stak",
+        "scopeName": "source.stak",
+        "path": "./syntaxes/stak.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "stak",
+        "path": "./snippets/stak.json"
+      }
+    ],
+    "configuration": {
+      "title": "Stak",
+      "properties": {
+        "stak.executablePath": {
+          "type": "string",
+          "default": "stak",
+          "description": "Path or command to launch the Stak CLI (e.g. 'stak', '/home/user/.local/bin/stak', or 'python3 -m stak')."
+        },
+        "stak.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Stak Language Server (`stak lsp`) for live diagnostics, hover docs, autocomplete, go-to-definition, and outline."
+        },
+        "stak.noContracts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass `--no-contracts` when running or building Stak files."
+        },
+        "stak.debugPy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass `--debug-py` when running Stak files or launching the REPL to show raw Python tracebacks on FFI exceptions."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "stak.runFile",
+        "title": "Stak: Run File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "stak.checkFile",
+        "title": "Stak: Check File",
+        "icon": "$(check)"
+      },
+      {
+        "command": "stak.buildFile",
+        "title": "Stak: Build Python",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "stak.openRepl",
+        "title": "Stak: Open Stak REPL",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "stak.restartServer",
+        "title": "Stak: Restart Language Server"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "stak.runFile",
+          "when": "resourceLangId == stak",
+          "group": "navigation"
+        },
+        {
+          "command": "stak.checkFile",
+          "when": "resourceLangId == stak",
+          "group": "stak@1"
+        },
+        {
+          "command": "stak.buildFile",
+          "when": "resourceLangId == stak",
+          "group": "stak@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "stak.runFile",
+          "when": "resourceLangId == stak",
+          "group": "stak@1"
+        },
+        {
+          "command": "stak.checkFile",
+          "when": "resourceLangId == stak",
+          "group": "stak@2"
+        },
+        {
+          "command": "stak.buildFile",
+          "when": "resourceLangId == stak",
+          "group": "stak@3"
+        }
+      ]
+    }
+  }
+}

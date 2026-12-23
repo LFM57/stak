@@ -1,0 +1,129 @@
+{
+  "Define Word": {
+    "prefix": "word",
+    "body": [
+      "[ $2 ] =: ${1:WordName}"
+    ],
+    "description": "Define a named PascalCase Stak word"
+  },
+  "Define Word with Stack-Effect Contract": {
+    "prefix": "wordc",
+    "body": [
+      ";; ${5:Describe what this word does.}",
+      "[",
+      "\t$4",
+      "] ( ${2:x:any} -- ${3:res:any} ) =: ${1:WordName}"
+    ],
+    "description": "Define a named word with doc comment and stack-effect contract"
+  },
+  "Define Record": {
+    "prefix": "rec",
+    "body": [
+      "{ \"${2:x}\" \"${3:y}\" } ^= ${1:RecordName}"
+    ],
+    "description": "Define a nominal Stak record type"
+  },
+  "If / Else Branch": {
+    "prefix": "if",
+    "body": [
+      "[ $1 ] [ $2 ] ?:"
+    ],
+    "description": "Conditional if/else (`?:`)"
+  },
+  "When Branch": {
+    "prefix": "when",
+    "body": [
+      "[ $1 ] ?."
+    ],
+    "description": "Run quotation when condition is truthy (`?.`)"
+  },
+  "Unless Branch": {
+    "prefix": "unless",
+    "body": [
+      "[ $1 ] ?!"
+    ],
+    "description": "Run quotation unless condition is truthy (`?!`)"
+  },
+  "While Loop": {
+    "prefix": "while",
+    "body": [
+      "[ $1 ] [ $2 ] @:"
+    ],
+    "description": "While loop (`@:`)"
+  },
+  "Repeat N Times": {
+    "prefix": "repeat",
+    "body": [
+      "${1:10} [ $2 ] #:"
+    ],
+    "description": "Repeat quotation N times with `_i` (`#:`)"
+  },
+  "Map Sequence": {
+    "prefix": "map",
+    "body": [
+      "[ $1 ] ~:"
+    ],
+    "description": "Map quotation over sequence (`~:`)"
+  },
+  "Filter Sequence": {
+    "prefix": "filter",
+    "body": [
+      "[ $1 ] ?~"
+    ],
+    "description": "Filter sequence with predicate (`?~`)"
+  },
+  "Each Loop": {
+    "prefix": "each",
+    "body": [
+      "[ $1 ] !:"
+    ],
+    "description": "Side-effect iteration over sequence (`!:`)"
+  },
+  "Fold / Reduce Sequence": {
+    "prefix": "fold",
+    "body": [
+      "${1:0} [ $2 ] /"
+    ],
+    "description": "Fold sequence from initial accumulator (`/`)"
+  },
+  "Try / Catch Error Handler": {
+    "prefix": "try",
+    "body": [
+      "[",
+      "\t$1",
+      "] [",
+      "\t_err .msg <!",
+      "\t$2",
+      "] !?"
+    ],
+    "description": "Try/catch block with `_err` map (`!?`)"
+  },
+  "Import Local Stak Module": {
+    "prefix": "imp",
+    "body": [
+      "\"./${1:utils}.sk\" => ${2:UTILS}"
+    ],
+    "description": "Import a local .sk module (`=>`)"
+  },
+  "Import Python 3 Module": {
+    "prefix": "pyimp",
+    "body": [
+      "\"${1:json}\" =% ${2:JSON}"
+    ],
+    "description": "Import a Python 3 module (`=%`)"
+  },
+  "Call Python Method (Positional Args)": {
+    "prefix": "pycall",
+    "body": [
+      "{ $3 } ${1:MOD} .${2:method}>>"
+    ],
+    "description": "Invoke a Python method with positional arguments (`.method>>`)"
+  },
+  "Call Python Method (Positional + Keyword Args)": {
+    "prefix": "pycallkw",
+    "body": [
+      "{ $3 } %{ \"${4:key}\" ${5:val} } ${1:MOD} .${2:method}%>"
+    ],
+    "description": "Invoke a Python method with positional and keyword arguments (`.method%>`)"
+  }
+}
